@@ -2255,6 +2255,17 @@ impl SynsClient {
         process_response_raw(response).await
     }
 
+    /// `EP-guide`: `GET /guide.md`, asking for markdown and carrying no
+    /// credential, answered as it arrives (`cli-commands/guide/COMMAND_SPEC.md`).
+    pub async fn get_guide(&self) -> Result<reqwest::Response, CliError> {
+        let url = format!("{}/guide.md", self.base_url);
+        self.client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "text/markdown")
+            .send_empty_bounded()
+            .await
+    }
+
     pub async fn explore(
         &self,
         query: Option<&str>,

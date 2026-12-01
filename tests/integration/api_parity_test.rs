@@ -711,10 +711,13 @@ fn repo_create_refuses_the_nouns_update_options() {
 /// until that inventory carries them; SPEC u300: `share` and `unshare`
 /// stand beside them, `unregistered` in `CLI_IA.md` alike.
 /// `checkouts` stands beside `repos` (cli-checkouts-on-this-machine).
+/// `guide` stands first, the help listing's first command row
+/// (syns-guide-for-agents).
 const REGISTERED: &[(&str, &[&str])] = &[
     (
         "",
         &[
+            "guide",
             "push",
             "pull",
             "sync",

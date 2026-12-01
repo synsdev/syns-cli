@@ -13,6 +13,7 @@ pub mod fork;
 pub mod forks;
 pub mod glob;
 pub mod grep;
+pub mod guide;
 pub mod history;
 pub mod links;
 pub mod login;

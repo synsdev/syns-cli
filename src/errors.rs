@@ -245,6 +245,14 @@ pub enum CliError {
     PathExists {
         line: String,
     },
+    /// `syns guide` (`CS-guide-str-none`): the server answered `404`, a
+    /// `200` whose media type is not `text/markdown`, or a body past
+    /// 1 MiB. `answered` is the status and the media type, `no type`
+    /// where none was given; code `not_found`, exit `1`.
+    NoGuide {
+        server: String,
+        answered: String,
+    },
     /// Issue 386: a bare `syns push --name` from a folder this repository
     /// never stood in — no identity file naming it, no base recorded —
     /// where `repo_id` already holds a commit, refused before any write,
@@ -562,6 +570,7 @@ impl CliError {
             CliError::InvalidChangeset { .. } => "invalid_changeset",
             CliError::CheckoutDirty { .. } => "checkout_dirty",
             CliError::PathNotFound { .. } => "not_found",
+            CliError::NoGuide { .. } => "not_found",
             CliError::PathExists { .. } => "path_exists",
             CliError::NameTaken { .. } => "name_taken",
         };
@@ -927,6 +936,9 @@ impl std::fmt::Display for CliError {
                 dir.display()
             ),
             CliError::ServerUnreachable { url } => write!(f, "could not reach server at {url}"),
+            CliError::NoGuide { server, answered } => {
+                write!(f, "{server} serves no agent guide (it answered {answered})")
+            }
             CliError::TlsRefused { url, reason } => {
                 write!(f, "tls_refused: the TLS layer refused {url}: {reason}")
             }

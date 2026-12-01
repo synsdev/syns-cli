@@ -130,6 +130,10 @@ impl From<WriteOpts> for write::WriteOptions {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// How Syns works, and how to build pages for syns.dev
+    ///
+    /// Print how Syns works, and how to build pages for syns.dev, as the server serves it
+    Guide,
     /// Push files to a repository
     Push(PushArgs),
     /// Pull files from a repository
@@ -698,6 +702,7 @@ async fn run(
     output: &output::Output,
 ) -> Result<(), errors::CliError> {
     match command {
+        Commands::Guide => commands::guide::cmd_guide(config, output).await?,
         Commands::Push(args) => commands::push::cmd_push(config, output, &args).await?,
         Commands::Pull {
             repo,
