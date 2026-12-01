@@ -78,7 +78,7 @@
           #
           # `cargoHash` covers Cargo.lock's whole closure, so it changes
           # whenever the lockfile does; `nix build` prints the new value.
-          cargoHash = "sha256-IFV3NE9qCeDJHcdnmOc7mtl/m/dzHP6I22EoC3e9p5c=";
+          cargoHash = "sha256-toOFCtZOsexPuAZT/QTKppHQMcg6lSU79/P7g47hE98=";
 
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = [ pkgs.openssl ];
