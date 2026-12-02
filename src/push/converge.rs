@@ -3499,6 +3499,21 @@ async fn converge_locked(
     right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     let _lock = copy.lock()?;
+    converge_held(client, token, copy, mode, opts, unlinked, right).await
+}
+
+/// `converge_locked` under a lock the caller holds: a sync's run, and a
+/// continue's with nothing standing (item
+/// a-readers-resolution-continue-sticks-at-every-turn-end).
+async fn converge_held(
+    client: &SynsClient,
+    token: Option<&str>,
+    copy: &WorkingCopy,
+    mode: ConvergeMode,
+    opts: SmartPushOptions,
+    unlinked: bool,
+    right: Option<&PublishRight>,
+) -> Result<SyncOutcome, CliError> {
     forget_held_as_one(&copy.root);
     if mode == ConvergeMode::Publish {
         refuse_unresolved_marked_identity(copy)?;
@@ -4809,8 +4824,37 @@ pub async fn continue_resolution(
     copy: &WorkingCopy,
     opts: SmartPushOptions,
 ) -> Result<SyncOutcome, CliError> {
+    continue_run(client, Some(token), copy, opts, None).await
+}
+
+/// `continue_resolution` for a run whose person may be unable to publish
+/// (item a-readers-resolution-continue-sticks-at-every-turn-end). With
+/// nothing standing the continue converges as that person's sync does,
+/// `right` read where the run would publish. Over a standing resolution it
+/// continues as before, reading no role, and only where that continue is
+/// handed back for review or refused `403` is the role read: a person who
+/// cannot publish has the resolution, its snapshots and any outbox dropped,
+/// every file kept as it stands, and converges as a retrieval. A run
+/// holding no credential over a standing resolution asks for a sign-in.
+pub async fn continue_resolution_with(
+    client: &SynsClient,
+    token: Option<&str>,
+    copy: &WorkingCopy,
+    opts: SmartPushOptions,
+    right: &PublishRight,
+) -> Result<SyncOutcome, CliError> {
+    continue_run(client, token, copy, opts, Some(right)).await
+}
+
+async fn continue_run(
+    client: &SynsClient,
+    token: Option<&str>,
+    copy: &WorkingCopy,
+    opts: SmartPushOptions,
+    right: Option<&PublishRight>,
+) -> Result<SyncOutcome, CliError> {
     let before = recorded_at_of(copy);
-    let outcome = continue_locked(client, token, copy, opts).await;
+    let outcome = continue_locked(client, token, copy, opts, right).await;
     // SPEC u291 `converge` 6.
     lay_recorded_base(copy, before, &outcome);
     outcome
@@ -4819,18 +4863,89 @@ pub async fn continue_resolution(
 /// `continue_resolution` under the copy's state lock.
 async fn continue_locked(
     client: &SynsClient,
-    token: &str,
+    token: Option<&str>,
     copy: &WorkingCopy,
     opts: SmartPushOptions,
+    right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     // 1
     let _lock = copy.lock()?;
+    // A continue with nothing standing is the sync's run, for a person who
+    // may be unable to publish too (item
+    // a-readers-resolution-continue-sticks-at-every-turn-end).
+    let standing = copy.resolution()?.is_some();
+    let token = match (token, standing) {
+        (None, true) => return Err(CliError::AuthRequired),
+        (None, false) => {
+            let mode = ConvergeMode::Retrieve { overwrite: false };
+            return converge_held(client, None, copy, mode, opts, false, right).await;
+        }
+        (Some(_), false) => {
+            let mode = ConvergeMode::Publish;
+            return converge_held(client, token, copy, mode, opts, false, right).await;
+        }
+        (Some(token), true) => token,
+    };
     forget_held_as_one(&copy.root);
     refuse_unresolved_marked_identity(copy)?;
     let opts = with_run_budget(opts);
     let staging = Staging::open(&opts.stores.write)?;
     let root = folder_root(client, Some(token), copy).await?;
+    let outcome = continue_standing(client, token, copy, opts.clone(), &staging, &root).await;
+    match right {
+        Some(right) if handed_back(&outcome) && copy.resolution()?.is_some() => {
+            // Read only now, so a continue that publishes asks nothing more.
+            if !matches!(
+                right.can_publish(client, Some(token), copy).await,
+                Ok(false)
+            ) {
+                return outcome;
+            }
+            copy.remove_outbox()?;
+            copy.remove_resolution()?;
+            copy.remove_snapshots()?;
+            converge_from_resolution(
+                client,
+                Some(token),
+                copy,
+                ConvergeMode::Retrieve { overwrite: false },
+                opts,
+                &staging,
+                None,
+                &root,
+                false,
+                Some(right),
+            )
+            .await
+        }
+        _ => outcome,
+    }
+}
 
+/// Whether a continue over a standing resolution ended without publishing
+/// in a way a person who cannot publish meets every time: the resolution
+/// handed back for review in this copy, or the publication refused `403`.
+fn handed_back(outcome: &Result<SyncOutcome, CliError>) -> bool {
+    matches!(
+        outcome,
+        Ok(SyncOutcome::ResolutionRequired(_, None))
+            | Err(CliError::Api {
+                status: Some(403),
+                ..
+            })
+    )
+}
+
+/// `continue_locked` 2 to 4, over the resolution standing, under a lock
+/// the caller holds.
+async fn continue_standing(
+    client: &SynsClient,
+    token: &str,
+    copy: &WorkingCopy,
+    opts: SmartPushOptions,
+    staging: &Staging,
+    root: &FolderRoot,
+) -> Result<SyncOutcome, CliError> {
     // 2
     match settle_outbox(client, Some(token), copy, ConvergeMode::Publish).await? {
         OutboxStep::Resume(parent) => {
@@ -4839,11 +4954,11 @@ async fn continue_locked(
                 token,
                 copy,
                 opts,
-                &staging,
+                staging,
                 Some(parent),
                 None,
                 None,
-                &root,
+                root,
             )
             .await;
         }
@@ -4856,9 +4971,9 @@ async fn continue_locked(
             copy,
             ConvergeMode::Publish,
             opts,
-            &staging,
+            staging,
             None,
-            &root,
+            root,
             false,
             None,
         )
@@ -4874,9 +4989,9 @@ async fn continue_locked(
             copy,
             ConvergeMode::Publish,
             opts,
-            &staging,
+            staging,
             None,
-            &root,
+            root,
             false,
             None,
         )
@@ -4884,7 +4999,7 @@ async fn continue_locked(
     }
 
     // 3 — the one collection, recorded as reviewed and handed on.
-    let folder = collect_folder(copy, &opts, &[], true, &root)?;
+    let folder = collect_folder(copy, &opts, &[], true, root)?;
     resolution.reviewed_tree = Some(folder.hashes.clone());
     copy.write_resolution(&resolution)?;
 
@@ -4894,11 +5009,11 @@ async fn continue_locked(
         token,
         copy,
         opts,
-        &staging,
+        staging,
         None,
         Some(folder),
         None,
-        &root,
+        root,
     )
     .await
 }

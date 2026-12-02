@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::errors::CliError;
 use crate::output::Output;
 use crate::push::converge::{
-    ConvergeMode, KeptWork, PublishRight, SyncOutcome, continue_resolution, converge_with,
+    ConvergeMode, KeptWork, PublishRight, SyncOutcome, continue_resolution_with, converge_with,
     discard_resolution,
 };
 use crate::push::reconcile::{CONFLICT_MARKERS, CollisionKind};
@@ -524,15 +524,11 @@ fn ensure_copy_identity(copy: &WorkingCopy, owner: &str, name: &str) -> Result<(
     ensure_identity_file(&copy.root, owner, name)
 }
 
-fn load_token(config: &Config) -> Result<String, CliError> {
-    TokenStore::new(config.credentials_path())
-        .read()?
-        .ok_or(CliError::AuthRequired)
-}
-
-/// The line a sync by a person who cannot publish writes on the
-/// diagnostic stream where local work stands (item
-/// a-readers-sync-fails-at-every-turn-end): none where none stands.
+/// The line a sync or a continue by a person who cannot publish writes on
+/// the diagnostic stream where local work stands (items
+/// a-readers-sync-fails-at-every-turn-end,
+/// a-readers-resolution-continue-sticks-at-every-turn-end): none where none
+/// stands.
 pub fn kept_work_line(kept: &KeptWork, signed_in: bool) -> Option<String> {
     if kept.local == 0 && kept.collided.is_empty() {
         return None;
@@ -554,6 +550,44 @@ pub fn kept_work_line(kept: &KeptWork, signed_in: bool) -> Option<String> {
         );
     }
     Some(line)
+}
+
+/// The right a run holding `token` converges with: none, asked of no one,
+/// where it holds no credential; read through `EP-get-repo` when first
+/// asked otherwise.
+fn publish_right(token: Option<&str>) -> PublishRight {
+    match token {
+        Some(_) => PublishRight::new(),
+        None => PublishRight::signed_out(),
+    }
+}
+
+/// A run holding no credential is answered not found by a repository it
+/// may not read: it asks for a sign-in instead.
+fn signed_out_refusal(
+    ran: Result<SyncOutcome, CliError>,
+    signed_in: bool,
+) -> Result<SyncOutcome, CliError> {
+    match ran {
+        Err(err) if !signed_in && (is_not_found(&err) || is_repo_not_found(&err)) => {
+            Err(CliError::AuthRequired)
+        }
+        ran => ran,
+    }
+}
+
+/// Write the kept-work line on the diagnostic stream where a run by a
+/// person who cannot publish ended synced or with no changes and left
+/// local work standing.
+fn warn_kept_work(ran: &Result<SyncOutcome, CliError>, right: &PublishRight, signed_in: bool) {
+    if let Ok(SyncOutcome::Synced { .. } | SyncOutcome::NoChanges) = ran
+        && right.publishes() == Some(false)
+        && let Some(line) = right
+            .kept()
+            .and_then(|kept| kept_work_line(&kept, signed_in))
+    {
+        eprintln!("{line}");
+    }
 }
 
 // ---- syns sync --------------------------------------------------------
@@ -580,12 +614,10 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
         // 3
         let token = TokenStore::new(config.credentials_path()).read()?;
         signed_in = token.is_some();
+        right = publish_right(token.as_deref());
         let mode = match &token {
             Some(_) => ConvergeMode::Publish,
-            None => {
-                right = PublishRight::signed_out();
-                ConvergeMode::Retrieve { overwrite: false }
-            }
+            None => ConvergeMode::Retrieve { overwrite: false },
         };
         // 4
         // Roadmap 279: the head and the blobs through v2 where served.
@@ -608,9 +640,7 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
         // A run holding no credential is answered not found by a
         // repository it may not read: it asks for a sign-in instead.
         match (converged, folder.as_ref(), token.as_deref()) {
-            (Err(err), _, None) if is_not_found(&err) || is_repo_not_found(&err) => {
-                Err(CliError::AuthRequired)
-            }
+            (converged, _, None) => signed_out_refusal(converged, false),
             (Err(err), Some(scope), Some(token))
                 if scope.identity.is_some() && is_not_found(&err) =>
             {
@@ -637,14 +667,7 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
     };
 
     let ran = run.await;
-    if let Ok(SyncOutcome::Synced { .. } | SyncOutcome::NoChanges) = &ran
-        && right.publishes() == Some(false)
-        && let Some(line) = right
-            .kept()
-            .and_then(|kept| kept_work_line(&kept, signed_in))
-    {
-        eprintln!("{line}");
-    }
+    warn_kept_work(&ran, &right, signed_in);
     match ran {
         Ok(outcome) => render_outcome(output, Some(&repo_id), outcome, None),
         Err(err) => render_error(output, Some(&repo_id), err),
@@ -765,19 +788,27 @@ pub async fn cmd_resolution(
             }),
             // 3
             ResolutionAction::Continue => {
-                let token = load_token(config)?;
+                // A continue by a person who cannot publish ends as their
+                // sync does (item
+                // a-readers-resolution-continue-sticks-at-every-turn-end).
+                let token = TokenStore::new(config.credentials_path()).read()?;
+                let signed_in = token.is_some();
+                let right = publish_right(token.as_deref());
                 // `resolution` is a verb of its own: its reads carry no
                 // lane (roadmap 271, C-2).
                 let client = SynsClient::new(config.server_url())?;
                 ensure_copy_identity(&copy, &owner, &name)?;
-                let outcome = continue_resolution(
+                let continued = continue_resolution_with(
                     &client,
-                    &token,
+                    token.as_deref(),
                     &copy,
                     convergence_options_for(config, output),
+                    &right,
                 )
-                .await?;
-                Ok(Rendered::Outcome(outcome))
+                .await;
+                let continued = signed_out_refusal(continued, signed_in);
+                warn_kept_work(&continued, &right, signed_in);
+                Ok(Rendered::Outcome(continued?))
             }
             // 4
             ResolutionAction::Discard => match copy.resolution()? {

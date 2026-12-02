@@ -8523,3 +8523,363 @@ fn differing_paths_of(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>
         .collect::<std::collections::BTreeSet<_>>()
         .len()
 }
+
+// ---- a reader's continue (item a-readers-resolution-continue-sticks-at-every-turn-end)
+
+const KEPT_A: &str = "; kept your version of a.md, which the workspace also changed";
+
+/// Whether the run's primary stream names a resolution.
+fn names_a_resolution(output: &std::process::Output) -> bool {
+    let out = String::from_utf8_lossy(&output.stdout);
+    out.contains("Recovery id:") || out.contains("resolution required")
+}
+
+/// R1, R2: a reader with no role, one with the read role, and a person
+/// signed out, whose edited path the head also changes, run `syns
+/// resolution continue` with nothing standing: exit 0, the head's other
+/// change taken, their side kept, no resolution and no marker, the sync's
+/// warning; a second continue and the sync after it answer alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_keeps_its_side_of_a_collision() {
+    let e = env().await;
+    for (role, signed_in) in [
+        (Some(json!("read")), true),
+        (Some(Value::Null), true),
+        (None, false),
+    ] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+        r.fake.admit_as(role.clone());
+        write_files(&r.dir, &[("a.md", "mine\n")]);
+        let h1 = r
+            .fake
+            .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+        let reason = if signed_in {
+            READER_WARNING
+        } else {
+            SIGNED_OUT_WARNING
+        };
+
+        for (run, args) in [
+            (1, &["resolution", "continue"][..]),
+            (2, &["resolution", "continue"][..]),
+            (3, &["sync", "--if-repo"][..]),
+        ] {
+            let ran = syns_at(&r.fake, &r.dir, signed_in, args).await;
+            let label = format!(
+                "role {role:?}, signed in {signed_in}, run {run}: {}",
+                told(&ran)
+            );
+            assert_eq!(exit_of(&ran), Some(0), "{label}");
+            assert_eq!(
+                warnings(&ran),
+                vec![format!("warning: 1 {reason}{KEPT_A}")],
+                "{label}"
+            );
+            assert!(!names_a_resolution(&ran), "{label}");
+            assert_eq!(read(&r.dir, "a.md"), "mine\n", "{label}");
+            assert_eq!(read(&r.dir, "c.md"), "c1\n", "{label}");
+            assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+            let base = r.copy.base().unwrap();
+            assert_eq!(base.commit_sha(), Some(h1.as_str()), "{label}");
+            assert_eq!(
+                base.file_sha("a.md"),
+                Some(blob_sha1(b"a0\n").as_str()),
+                "{label}"
+            );
+            assert!(r.fake.push_bodies().is_empty(), "{label}");
+            assert_eq!(r.fake.head().0, h1, "{label}");
+        }
+        // The role is asked once a run, and of no one signed out.
+        assert_eq!(r.fake.record_reads(), if signed_in { 3 } else { 0 });
+    }
+}
+
+/// R1 in machine-readable mode: the reader's continue answers `synced` or
+/// `no_changes`, with the warning on the diagnostic stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_answers_a_sync_outcome_in_machine_mode() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.fake
+        .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+
+    let ran = syns_at(&r.fake, &r.dir, true, &["--json", "resolution", "continue"]).await;
+    assert_eq!(exit_of(&ran), Some(0), "{}", told(&ran));
+    let document: Value =
+        serde_json::from_slice(&ran.stdout).unwrap_or_else(|_| panic!("{}", told(&ran)));
+    assert_eq!(document["outcome"], "synced", "{}", told(&ran));
+    assert_eq!(document["publication"], Value::Null, "{}", told(&ran));
+    assert_eq!(
+        warnings(&ran),
+        vec![format!("warning: 1 {READER_WARNING}{KEPT_A}")],
+        "{}",
+        told(&ran)
+    );
+}
+
+/// R3: a reader holding a kept edit and no collision, and a person signed
+/// out alike, run `continue`: exit 0 with the sync's warning, not a
+/// refusal, nothing sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_keeps_a_kept_edit() {
+    let e = env().await;
+    for (role, signed_in) in [(Some(json!("read")), true), (None, false)] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("b.md", "b0\n")]).await;
+        r.fake.admit_as(role.clone());
+        write_files(&r.dir, &[("b.md", "mine\n")]);
+        let h1 = r.fake.commit_changes(&[("a.md", Some("a1\n"))]);
+        let reason = if signed_in {
+            READER_WARNING
+        } else {
+            SIGNED_OUT_WARNING
+        };
+
+        let ran = syns_at(&r.fake, &r.dir, signed_in, &["resolution", "continue"]).await;
+        let label = format!("role {role:?}: {}", told(&ran));
+        assert_eq!(exit_of(&ran), Some(0), "{label}");
+        assert_eq!(
+            warnings(&ran),
+            vec![format!("warning: 1 {reason}")],
+            "{label}"
+        );
+        assert_eq!(read(&r.dir, "a.md"), "a1\n", "{label}");
+        assert_eq!(read(&r.dir, "b.md"), "mine\n", "{label}");
+        assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+        assert!(r.fake.push_bodies().is_empty(), "{label}");
+        assert_eq!(r.fake.head().0, h1, "{label}");
+    }
+}
+
+/// R4: a reader's copy already holding a resolution — one an earlier
+/// release's continue raised over a kept collision, its markers standing,
+/// and the same once the markers were taken out and that continue refused
+/// — answers a reader's `continue` at exit 0: the resolution and any
+/// outbox gone, every file's bytes as they stood, nothing restored, the
+/// warning naming the path, and the sync after it at exit 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_drops_a_standing_resolution_and_keeps_the_files() {
+    let e = env().await;
+    for reviewed in [false, true] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+        r.fake.admit_as(Some(json!("read")));
+        write_files(&r.dir, &[("a.md", "mine\n")]);
+        let h1 = r
+            .fake
+            .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+        let kept = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+        assert_eq!(exit_of(&kept), Some(0), "{}", told(&kept));
+
+        // What the continue of an earlier release left: a resolution over
+        // the kept collision, markers written into `a.md`.
+        let raised = continue_resolution(&r.fake.client(), TOKEN, &r.copy, e.opts())
+            .await
+            .unwrap();
+        assert!(
+            matches!(raised, SyncOutcome::ResolutionRequired(..)),
+            "{raised:?}"
+        );
+        assert!(read(&r.dir, "a.md").contains("<<<<<<<"));
+        if reviewed {
+            // The markers taken out, as the instruction says; that
+            // continue is refused and leaves the reviewed tree recorded.
+            write_files(&r.dir, &[("a.md", "mine, merged\n")]);
+            let refused = continue_resolution(&r.fake.client(), TOKEN, &r.copy, e.opts()).await;
+            assert!(refused.is_err(), "{refused:?}");
+        }
+        assert!(r.copy.resolution().unwrap().is_some());
+        let standing = folder_hashes(&r.dir);
+        let pushes = r.fake.push_bodies().len();
+
+        let ran = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+        let label = format!("reviewed {reviewed}: {}", told(&ran));
+        assert_eq!(exit_of(&ran), Some(0), "{label}");
+        assert_eq!(
+            warnings(&ran),
+            vec![format!("warning: 1 {READER_WARNING}{KEPT_A}")],
+            "{label}"
+        );
+        assert!(!names_a_resolution(&ran), "{label}");
+        assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+        assert!(r.copy.outbox().unwrap().is_none(), "{label}");
+        assert_eq!(folder_hashes(&r.dir), standing, "{label}");
+        assert_eq!(r.fake.head().0, h1, "{label}");
+        // Marked, nothing is sent; reviewed, the one publication refused.
+        assert_eq!(
+            r.fake.push_bodies().len(),
+            pushes + usize::from(reviewed),
+            "{label}"
+        );
+
+        let synced = syns_at(&r.fake, &r.dir, true, &["sync", "--if-repo"]).await;
+        let label = format!("reviewed {reviewed}: {}", told(&synced));
+        assert_eq!(exit_of(&synced), Some(0), "{label}");
+        assert_eq!(
+            warnings(&synced),
+            vec![format!("warning: 1 {READER_WARNING}{KEPT_A}")],
+            "{label}"
+        );
+        assert_eq!(folder_hashes(&r.dir), standing, "{label}");
+        assert_eq!(r.fake.head().0, h1, "{label}");
+    }
+}
+
+/// R5: a reader with nothing kept runs `continue` as before: the head's
+/// change taken, `Synced`, no warning, no role asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_with_nothing_kept_takes_the_head() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    let h1 = r.fake.commit_changes(&[("a.md", Some("a1\n"))]);
+
+    let ran = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&ran), Some(0), "{}", told(&ran));
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("Synced alice/proj"),
+        "{}",
+        told(&ran)
+    );
+    assert!(warnings(&ran).is_empty(), "{}", told(&ran));
+    assert_eq!(read(&r.dir, "a.md"), "a1\n");
+    assert_eq!(r.copy.base().unwrap().commit_sha(), Some(h1.as_str()));
+    assert_eq!(r.fake.record_reads(), 0);
+}
+
+/// R6: a writer's continue is as before: a collision the sync raised
+/// publishes once reviewed, reading no role; a fresh collision met by a
+/// continue with nothing standing answers resolution required; a reader
+/// made writer meets a kept collision as a resolution; signed out over a
+/// standing resolution, a sign-in is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_writers_continue_is_as_before() {
+    let e = env().await;
+
+    // A collision raised by the sync, reviewed and continued.
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.fake.commit_changes(&[("a.md", Some("theirs\n"))]);
+    let collided = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&collided), Some(4), "{}", told(&collided));
+    let reads = r.fake.record_reads();
+    write_files(&r.dir, &[("a.md", "both\n")]);
+    let signed_out = syns_at(&r.fake, &r.dir, false, &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&signed_out), Some(1), "{}", told(&signed_out));
+    assert!(
+        String::from_utf8_lossy(&signed_out.stderr)
+            .contains("authentication required — run 'syns login' first"),
+        "{}",
+        told(&signed_out)
+    );
+    assert!(r.copy.resolution().unwrap().is_some());
+    let published = syns_at(&r.fake, &r.dir, true, &["--json", "resolution", "continue"]).await;
+    assert_eq!(exit_of(&published), Some(0), "{}", told(&published));
+    let document: Value = serde_json::from_slice(&published.stdout)
+        .unwrap_or_else(|_| panic!("{}", told(&published)));
+    assert_eq!(document["outcome"], "synced", "{}", told(&published));
+    assert!(document["publication"].is_object(), "{}", told(&published));
+    assert!(warnings(&published).is_empty(), "{}", told(&published));
+    assert_eq!(r.fake.head().1["a.md"], "both\n");
+    assert_eq!(
+        r.fake.record_reads(),
+        reads,
+        "no role read over a standing resolution"
+    );
+
+    // A fresh collision met by a continue with nothing standing.
+    write_files(&r.dir, &[("a.md", "again\n")]);
+    let h2 = r.fake.commit_changes(&[("a.md", Some("theirs again\n"))]);
+    let fresh = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&fresh), Some(4), "{}", told(&fresh));
+    assert!(r.copy.resolution().unwrap().is_some());
+    assert!(read(&r.dir, "a.md").contains("<<<<<<<"));
+    assert_eq!(r.fake.head().0, h2);
+    // Continued with the markers standing, it is handed back as before.
+    let marked = read(&r.dir, "a.md");
+    let again = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&again), Some(4), "{}", told(&again));
+    assert!(r.copy.resolution().unwrap().is_some());
+    assert_eq!(read(&r.dir, "a.md"), marked);
+    assert_eq!(r.fake.head().0, h2);
+
+    // A reader's kept collision, the role then raised to `write`.
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    let h1 = r.fake.commit_changes(&[("a.md", Some("theirs\n"))]);
+    let kept = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&kept), Some(0), "{}", told(&kept));
+    r.fake.admit_as(None);
+    let met = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&met), Some(4), "{}", told(&met));
+    let resolution = r.copy.resolution().unwrap().expect("a resolution");
+    assert!(
+        resolution.collisions.iter().any(|(path, _)| path == "a.md"),
+        "{resolution:?}"
+    );
+    assert_eq!(r.fake.head().0, h1);
+    assert_eq!(r.fake.head().1["a.md"], "theirs\n");
+}
+
+/// A writer made a reader while an interrupted publication stands in the
+/// outbox, nothing else standing: the continue leaves it unsent and
+/// converges as the reader's sync does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_continue_resumes_no_standing_publication() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.copy
+        .write_outbox(&Outbox {
+            parent_commit: Some(r.h0.clone()),
+            tree: folder_hashes(&r.dir),
+        })
+        .unwrap();
+
+    let ran = syns_at(&r.fake, &r.dir, true, &["resolution", "continue"]).await;
+
+    assert_eq!(exit_of(&ran), Some(0), "{}", told(&ran));
+    assert_eq!(
+        warnings(&ran),
+        vec![format!("warning: 1 {READER_WARNING}")],
+        "{}",
+        told(&ran)
+    );
+    assert!(r.fake.push_bodies().is_empty());
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert_eq!(r.fake.record_reads(), 1);
+}
+
+/// A signed-out continue of a private workspace's copy still asks for a
+/// sign-in, an edit standing or not, raising no resolution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_signed_out_continue_of_a_private_workspace_asks_for_a_sign_in() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.make_private();
+    for edit in [false, true] {
+        if edit {
+            write_files(&r.dir, &[("a.md", "mine\n")]);
+        }
+        let ran = syns_at(&r.fake, &r.dir, false, &["resolution", "continue"]).await;
+        assert_eq!(exit_of(&ran), Some(1), "{}", told(&ran));
+        assert!(
+            String::from_utf8_lossy(&ran.stderr)
+                .contains("authentication required — run 'syns login' first"),
+            "{}",
+            told(&ran)
+        );
+        assert!(r.copy.resolution().unwrap().is_none());
+        assert!(r.fake.push_bodies().is_empty());
+    }
+}
