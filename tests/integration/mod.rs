@@ -51,4 +51,5 @@ mod v2_folder_test;
 mod v2_pull_test;
 mod v2_read_test;
 mod version_test;
+mod watch_test;
 mod writes_test;

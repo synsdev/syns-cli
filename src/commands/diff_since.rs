@@ -127,6 +127,8 @@ pub(crate) struct Span {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Credit {
     pub version: u32,
+    /// The version's commit.
+    pub commit: String,
     pub author: String,
     pub provenance: Option<CommitProvenance>,
 }
@@ -135,6 +137,7 @@ impl Credit {
     fn of(entry: &VersionEntry) -> Credit {
         Credit {
             version: entry.version,
+            commit: entry.sha.clone(),
             author: entry.author.clone(),
             provenance: entry.provenance.clone(),
         }
@@ -357,24 +360,26 @@ struct EndOut<'a> {
     version: Option<u32>,
 }
 
+/// A path's provenance as `syns diff --provenance --json` writes it (and
+/// `syns watch`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ProvenanceOut {
-    version: u32,
-    publisher: String,
+pub(crate) struct ProvenanceOut {
+    pub(crate) version: u32,
+    pub(crate) publisher: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    integration: Option<String>,
+    pub(crate) integration: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    run: Option<String>,
+    pub(crate) run: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    trigger: Option<String>,
+    pub(crate) trigger: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    task_ref: Option<String>,
-    recorded: bool,
+    pub(crate) task_ref: Option<String>,
+    pub(crate) recorded: bool,
 }
 
 impl ProvenanceOut {
-    fn of(credit: &Credit) -> ProvenanceOut {
+    pub(crate) fn of(credit: &Credit) -> ProvenanceOut {
         let recorded = credit.provenance.as_ref();
         ProvenanceOut {
             version: credit.version,
@@ -390,7 +395,7 @@ impl ProvenanceOut {
     }
 
     /// `CS-diff-blk-change-line`'s fourth column.
-    fn detail(&self) -> String {
+    pub(crate) fn detail(&self) -> String {
         if !self.recorded {
             return "(no provenance recorded)".to_string();
         }

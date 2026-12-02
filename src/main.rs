@@ -361,6 +361,32 @@ enum Commands {
         #[command(flatten)]
         scope: RepoScopeArgs,
     },
+    /// Print one line per change to the files, frontmatter keys or sections named
+    ///
+    /// Print one line per change to the files, frontmatter keys or sections named, polling the
+    /// repository's head every 15 seconds, until a signal, a refusal or, under --once, the first
+    /// poll that printed. Each line names the version, the path, what changed and who published
+    /// it through what.
+    Watch {
+        /// Watch these paths and what lies under them (all where none is given)
+        #[arg(value_name = "PATH")]
+        paths: Vec<String>,
+        /// Report a path only when this frontmatter key's value changed (repeatable)
+        #[arg(long = "field", value_name = "KEY")]
+        fields: Vec<String>,
+        /// Report a path only when the body of this `## ` section changed (repeatable)
+        #[arg(long = "section", value_name = "HEADING")]
+        sections: Vec<String>,
+        /// Start from this version (number or SHA): what changed since it prints at once
+        #[arg(long, value_name = "VERSION")]
+        since: Option<String>,
+        /// Exit 0 after the first poll that printed
+        #[arg(long)]
+        once: bool,
+        /// Watch another repository, as OWNER/NAME
+        #[arg(long, value_name = "OWNER/NAME", value_parser = read::parse_repo_id)]
+        repo: Option<String>,
+    },
     /// Revert a file to a previous version, published as one commit against --parent
     Revert {
         /// File path to revert
@@ -864,6 +890,24 @@ async fn run(
                 commands::history::cmd_history(config, output, file, limit, offset, scope).await?
             }
         },
+        Commands::Watch {
+            paths,
+            fields,
+            sections,
+            since,
+            once,
+            repo,
+        } => {
+            let args = commands::watch::WatchArgs {
+                paths,
+                fields,
+                sections,
+                since,
+                once,
+                repo,
+            };
+            commands::watch::cmd_watch(config, output, args).await?
+        }
         Commands::Diff {
             from,
             to,

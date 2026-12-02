@@ -712,7 +712,7 @@ fn repo_create_refuses_the_nouns_update_options() {
 /// stand beside them, `unregistered` in `CLI_IA.md` alike.
 /// `checkouts` stands beside `repos` (cli-checkouts-on-this-machine).
 /// `guide` stands first, the help listing's first command row
-/// (syns-guide-for-agents).
+/// (syns-guide-for-agents). `watch` stands after `diff` (syns-watch).
 const REGISTERED: &[(&str, &[&str])] = &[
     (
         "",
@@ -736,6 +736,7 @@ const REGISTERED: &[(&str, &[&str])] = &[
             "status",
             "history",
             "diff",
+            "watch",
             "revert",
             "repo",
             "repos",

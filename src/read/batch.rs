@@ -306,6 +306,23 @@ async fn send_chunk(
     if !crate::read::v2::is_shaped(&response, "application/x-syns-frames") {
         return Attempt::Final(crate::read::v2::unshaped());
     }
+    read_frames(response, at, asks, state, second, sink).await
+}
+
+/// The frames of one answer of the batch's own media type, each checked
+/// and handed to `sink` for the asks `state` leaves; answers the header.
+/// An ask answered `too_large` where `second` does not mark it moves to
+/// `state.again`.
+async fn read_frames(
+    response: reqwest::Response,
+    at: &str,
+    asks: &[Ask],
+    state: &Mutex<Chunk>,
+    second: &[bool],
+    sink: &dyn Sink,
+) -> Attempt<(Header, bool)> {
+    let status = response.status();
+    let left: Vec<usize> = state.lock().unwrap_or_else(|e| e.into_inner()).left.clone();
     let mut stream = Stream::new(response);
     let header = match stream.line().await {
         Ok(Some(line)) => match serde_json::from_slice::<HeaderLine>(&line) {
@@ -465,6 +482,34 @@ async fn send_chunk(
         Err(Short::Stopped) => Attempt::Done((header, true)),
         Err(Short::Check(err)) => Attempt::Final(err),
         Err(Short::Cut(err)) => Attempt::Failed { err, progress },
+    }
+}
+
+/// The frames of an answer to a read of `asks` the caller sent once
+/// (`syns watch`, which keeps no budgets of its own), every ask handed to
+/// `sink` in order. An ask answered `too_large` is handed on where `last`,
+/// and otherwise answered among the asks to send again (it may have been
+/// left out only to keep the answer within `LIM-read-batch-answer`). The
+/// caller has checked the status and the media type.
+pub(crate) async fn answer_frames(
+    response: reqwest::Response,
+    at: &str,
+    asks: &[Ask],
+    last: bool,
+    sink: &dyn Sink,
+) -> Attempt<Vec<usize>> {
+    let state = Mutex::new(Chunk {
+        left: (0..asks.len()).collect(),
+        again: Vec::new(),
+    });
+    let second = vec![last; asks.len()];
+    let answer = read_frames(response, at, asks, &state, &second, sink).await;
+    let again = state.into_inner().unwrap_or_else(|e| e.into_inner()).again;
+    match answer {
+        Attempt::Done(_) => Attempt::Done(again),
+        Attempt::Failed { err, progress } => Attempt::Failed { err, progress },
+        Attempt::Wait { wait, err } => Attempt::Wait { wait, err },
+        Attempt::Final(err) => Attempt::Final(err),
     }
 }
 

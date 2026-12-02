@@ -34,5 +34,6 @@ pub mod sync;
 pub mod teams;
 pub mod upgrade;
 pub mod users;
+pub mod watch;
 pub mod whoami;
 pub mod write;

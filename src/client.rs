@@ -877,7 +877,7 @@ pub(crate) fn address_segment(label: &str, value: &str) -> Result<String, CliErr
 /// and empty ones dropped; a `.` or `..` segment refused as
 /// `CONFIG_ERROR` before any request, since the URL parser folds it and
 /// its `%2e` spellings into another route (issue 211, D-134; issue 258).
-fn encode_path_segments(path: &str) -> Result<String, CliError> {
+pub(crate) fn encode_path_segments(path: &str) -> Result<String, CliError> {
     let mut encoded = Vec::new();
     for segment in path.split('/').filter(|segment| !segment.is_empty()) {
         if matches!(segment, "." | "..") {
@@ -1630,6 +1630,27 @@ impl SynsClient {
         token: Option<&str>,
     ) -> reqwest::RequestBuilder {
         let url = format!("{}/api/v2/repos/{address}/{tail}", self.base_url);
+        let mut req = self.in_read_lane(self.client.get(&url));
+        if !query.is_empty() {
+            req = req.query(query);
+        }
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req
+    }
+
+    /// A `GET` of `/api/v1/repos/{address}/{tail}` with `query`, in this
+    /// client's read lane: `syns watch`'s version reads (`EP-versions`,
+    /// `EP-get-version`), each sent once.
+    pub(crate) fn v1_get(
+        &self,
+        address: &str,
+        tail: &str,
+        query: &[(&str, &str)],
+        token: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}/api/v1/repos/{address}/{tail}", self.base_url);
         let mut req = self.in_read_lane(self.client.get(&url));
         if !query.is_empty() {
             req = req.query(query);

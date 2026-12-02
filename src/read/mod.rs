@@ -438,7 +438,7 @@ fn leaving_folder(typed: &str, folder: &FolderScope) -> CliError {
 
 /// The refusal of a path climbing above the repository's root with no
 /// folder bound (issue 211, D-134).
-fn leaving_repository(typed: &str) -> CliError {
+pub(crate) fn leaving_repository(typed: &str) -> CliError {
     CliError::Config {
         message: format!(
             "{typed} names no path inside the repository; name one counted from its root"
