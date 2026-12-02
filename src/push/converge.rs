@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // Issue 268, roadmap 277: a raw read's resends are `client::resend_read`'s.
-use crate::client::{EntryType, PushResponse, SynsClient, resend_read};
+use crate::client::{CollaboratorRole, EntryType, PushResponse, SynsClient, resend_read};
 use crate::errors::{ApiErrorContext, CliError};
 use crate::push::collector::{
     CollectOptions, CollectResult, CollectedFile, HELD_BYTES_BUDGET, HeldBytes, Hold,
@@ -138,6 +138,100 @@ pub enum SyncOutcome {
     ValidationFailure(CliError),
     AttentionRequired(Option<Resolution>),
     NoRepository,
+}
+
+// ---- a reader's run (item a-readers-sync-fails-at-every-turn-end) -------
+
+/// Whether the person a `syns sync` or a retrieval converges for may
+/// publish to the copy's repository (FEATURE_SPEC, item
+/// a-readers-sync-fails-at-every-turn-end): none holding no credential, and
+/// none whose role `EP-get-repo` answers is `null` or `read`; every other
+/// role, and a repository not found, publish as before, the server
+/// deciding. Asked once a run, only where the run would publish or meets a
+/// collision; and what a run that could not publish kept.
+#[derive(Debug, Default)]
+pub struct PublishRight {
+    answer: std::sync::OnceLock<bool>,
+    kept: std::sync::Mutex<Option<KeptWork>>,
+}
+
+/// The local work a run by a person who cannot publish left standing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptWork {
+    /// The repository the copy converges with.
+    pub repo: String,
+    /// How many paths the folder holds otherwise than the base it records.
+    pub local: usize,
+    /// The paths both sides changed whose local bytes were kept.
+    pub collided: Vec<String>,
+}
+
+impl PublishRight {
+    /// A right read through `EP-get-repo` when first asked.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The right of a run holding no credential: none, asked of no one.
+    pub fn signed_out() -> Self {
+        let right = Self::default();
+        let _ = right.answer.set(false);
+        right
+    }
+
+    /// The answer, where one was read or set.
+    pub fn publishes(&self) -> Option<bool> {
+        self.answer.get().copied()
+    }
+
+    /// What the run kept, where it converged as a reader's retrieval.
+    pub fn kept(&self) -> Option<KeptWork> {
+        self.kept.lock().ok().and_then(|kept| kept.clone())
+    }
+
+    fn keep(&self, copy: &WorkingCopy, local: usize, collided: Vec<String>) {
+        if let Ok(mut kept) = self.kept.lock() {
+            *kept = Some(KeptWork {
+                repo: repo_id(copy),
+                local,
+                collided,
+            });
+        }
+    }
+
+    async fn can_publish(
+        &self,
+        client: &SynsClient,
+        token: Option<&str>,
+        copy: &WorkingCopy,
+    ) -> Result<bool, CliError> {
+        if let Some(answer) = self.answer.get() {
+            return Ok(*answer);
+        }
+        let answer = match token {
+            None => false,
+            Some(token) => match client.get_repo(&repo_id(copy), Some(token)).await {
+                Ok(record) => !matches!(record.role, None | Some(CollaboratorRole::Read)),
+                Err(err) if is_repository_not_found(&err) => true,
+                Err(err) => return Err(err),
+            },
+        };
+        let _ = self.answer.set(answer);
+        Ok(answer)
+    }
+}
+
+/// Whether a run may publish: always where no right is asked.
+async fn may_publish(
+    right: Option<&PublishRight>,
+    client: &SynsClient,
+    token: Option<&str>,
+    copy: &WorkingCopy,
+) -> Result<bool, CliError> {
+    match right {
+        Some(right) => right.can_publish(client, token, copy).await,
+        None => Ok(true),
+    }
 }
 
 // ---- the run's staging (SPEC u280 `Staging`) ---------------------------
@@ -1904,6 +1998,25 @@ fn hold_root_identity(folder: &mut Folder) {
     folder.remove(ROOT_IDENTITY);
 }
 
+/// Whether a publication from `folder` would send anything: the folder,
+/// the root identity file left out where `hold` holds it, differs from
+/// both the base and the head, paths an exclusion keeps out aside (a
+/// reader's sync, item a-readers-sync-fails-at-every-turn-end).
+fn publishes_local_work(
+    copy: &WorkingCopy,
+    folder: &Folder,
+    hold: bool,
+    base_files: &BTreeMap<String, String>,
+    head_files: &BTreeMap<String, String>,
+) -> bool {
+    let mut hashes = folder.hashes.clone();
+    if hold {
+        hashes.remove(ROOT_IDENTITY);
+    }
+    let excluded = excluded_on_disk(copy, &hashes, base_files.keys().chain(head_files.keys()));
+    hashes != without(base_files, &excluded) && hashes != without(head_files, &excluded)
+}
+
 /// The entries a convergence records as the base at the head's commit
 /// (SPEC u306 Contract Surface, `recorded_entries`): the head's, but where
 /// the run held out a root identity file hashing `held` over a base
@@ -2101,6 +2214,9 @@ enum Prepared {
         written: Vec<String>,
         removed: Vec<String>,
     },
+    /// A reader's retrieval that kept every collision as the last run
+    /// left it, recording nothing new.
+    Unchanged,
     Resolution(Resolution),
     Attention(Option<Resolution>),
     /// SPEC u291 `converge` 4: another working copy of the holder standing
@@ -2329,6 +2445,10 @@ struct Candidate<'a> {
     held_root_identity: bool,
     /// Where every collection of the run is taken from (SPEC u291).
     root: &'a FolderRoot,
+    /// A retrieval's: where it answers that the person cannot publish, a
+    /// collision keeps the local bytes and raises no resolution (item
+    /// a-readers-sync-fails-at-every-turn-end).
+    right: Option<&'a PublishRight>,
 }
 
 /// A run's hold over the root identity file (u263), carrying the held
@@ -2437,6 +2557,11 @@ async fn prepare_candidate(
     // goes on to write a resolution and released once it is written.
     let mut review: Option<ReviewLock> = None;
     let recorded = served_under(copy);
+    // A reader's retrieval: the paths whose local bytes a pass kept over a
+    // collision, and the paths whose prior base entry the base keeps.
+    let mut kept: BTreeSet<String> = BTreeSet::new();
+    let mut kept_base: BTreeSet<String> = BTreeSet::new();
+    let mut kept_local: BTreeSet<String> = BTreeSet::new();
 
     // A preparation resumed over a resolution a killed or failed run left
     // half-written keeps that run's summaries, and counts a path already
@@ -2533,6 +2658,23 @@ async fn prepare_candidate(
             &folder.hashes,
             &without(&head.files, &excluded),
         );
+        // A retrieval by a person who cannot publish keeps the local side
+        // of every collision, writing none of the head's there and raising
+        // no resolution (item a-readers-sync-fails-at-every-turn-end).
+        kept.clear();
+        kept_base.clear();
+        kept_local.clear();
+        let keeps = !candidate.publishing && candidate.right.is_some();
+        if keeps
+            && !rec.collisions.is_empty()
+            && !may_publish(candidate.right, client, token, copy).await?
+        {
+            for (path, _) in rec.collisions.drain(..) {
+                kept_base.insert(path.clone());
+                kept_local.insert(path.clone());
+                kept.insert(path);
+            }
+        }
         // `converge` 4 — the collection's bytes given back, then every
         // head file this pass writes, each collision's head content and a
         // modify/modify collision's base content read before any state or
@@ -2716,6 +2858,13 @@ async fn prepare_candidate(
                         (file.clone(), CollisionKind::FileFolder, vec![file])
                     }
                 };
+            // A reader's retrieval: the local work stays, the head's file
+            // is left unwritten and its path keeps the prior base entry.
+            if keeps && !may_publish(candidate.right, client, token, copy).await? {
+                kept_base.insert(path);
+                kept.insert(contested);
+                continue;
+            }
             for file in local_files {
                 if folder.files.contains_key(&file) {
                     held_paths.push((file, true));
@@ -3003,16 +3152,40 @@ async fn prepare_candidate(
                 }
                 None => {
                     // SPEC u306 `converge` 5: the base recorded is
-                    // `recorded_entries`'.
+                    // `recorded_entries`'. A reader's retrieval: each path
+                    // it kept over a collision keeps the prior base's
+                    // entry, none where that base named none.
+                    let prior = candidate
+                        .base_commit
+                        .is_some()
+                        .then_some(&candidate.base_files);
+                    let mut unchanged = false;
                     if let Some(commit) = &head.commit {
-                        let prior = candidate
-                            .base_commit
-                            .is_some()
-                            .then_some(&candidate.base_files);
-                        copy.record_base(
-                            commit,
-                            recorded_entries(held_hash.as_deref(), prior, &head.files),
-                        )?;
+                        let mut entries =
+                            recorded_entries(held_hash.as_deref(), prior, &head.files);
+                        for path in &kept_base {
+                            match prior.and_then(|prior| prior.get(path)) {
+                                Some(entry) => entries.insert(path.clone(), entry.clone()),
+                                None => entries.remove(path),
+                            };
+                        }
+                        unchanged = !kept_base.is_empty()
+                            && written.is_empty()
+                            && removed.is_empty()
+                            && candidate.base_commit.as_ref() == Some(commit)
+                            && entries == to_hash_map(&candidate.base_files);
+                        if !unchanged {
+                            copy.record_base(commit, entries)?;
+                        }
+                    }
+                    if let Some(right) = candidate.right
+                        && right.publishes() == Some(false)
+                    {
+                        let local = local_paths.union(&kept_local).count();
+                        right.keep(copy, local, kept.iter().cloned().collect());
+                    }
+                    if unchanged {
+                        return Ok(Prepared::Unchanged);
                     }
                     Ok(Prepared::Synced {
                         written: written.into_iter().collect(),
@@ -3033,6 +3206,7 @@ fn prepared_outcome(prepared: Prepared) -> SyncOutcome {
             removed,
             published: None,
         },
+        Prepared::Unchanged => SyncOutcome::NoChanges,
         Prepared::Resolution(resolution) => SyncOutcome::ResolutionRequired(resolution, None),
         Prepared::Attention(resolution) => SyncOutcome::AttentionRequired(resolution),
         Prepared::Elsewhere(resolution, dir) => {
@@ -3136,7 +3310,23 @@ pub async fn converge(
     mode: ConvergeMode,
     opts: SmartPushOptions,
 ) -> Result<SyncOutcome, CliError> {
-    converge_run(client, token, copy, mode, opts, false).await
+    converge_run(client, token, copy, mode, opts, false, None).await
+}
+
+/// `converge` for a run whose person may be unable to publish (item
+/// a-readers-sync-fails-at-every-turn-end): where `right` answers that
+/// they cannot, a publication converges as a retrieval instead, and a
+/// retrieval keeps the local bytes of every collision, raising no
+/// resolution.
+pub async fn converge_with(
+    client: &SynsClient,
+    token: Option<&str>,
+    copy: &WorkingCopy,
+    mode: ConvergeMode,
+    opts: SmartPushOptions,
+    right: &PublishRight,
+) -> Result<SyncOutcome, CliError> {
+    converge_run(client, token, copy, mode, opts, false, Some(right)).await
 }
 
 /// Issue 386: a bare publication into a repository the folder's identity
@@ -3151,7 +3341,16 @@ pub async fn converge_unlinked(
     copy: &WorkingCopy,
     opts: SmartPushOptions,
 ) -> Result<SyncOutcome, CliError> {
-    converge_run(client, Some(token), copy, ConvergeMode::Publish, opts, true).await
+    converge_run(
+        client,
+        Some(token),
+        copy,
+        ConvergeMode::Publish,
+        opts,
+        true,
+        None,
+    )
+    .await
 }
 
 async fn converge_run(
@@ -3161,9 +3360,10 @@ async fn converge_run(
     mode: ConvergeMode,
     opts: SmartPushOptions,
     unlinked: bool,
+    right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     let before = recorded_at_of(copy);
-    let outcome = converge_locked(client, token, copy, mode, opts, unlinked).await;
+    let outcome = converge_locked(client, token, copy, mode, opts, unlinked, right).await;
     // SPEC u291 `converge` 6: with the folder copy's lock released, the
     // base the run recorded is laid over every copy enclosing it.
     lay_recorded_base(copy, before, &outcome);
@@ -3296,12 +3496,14 @@ async fn converge_locked(
     mode: ConvergeMode,
     opts: SmartPushOptions,
     unlinked: bool,
+    right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     let _lock = copy.lock()?;
     forget_held_as_one(&copy.root);
     if mode == ConvergeMode::Publish {
         refuse_unresolved_marked_identity(copy)?;
     }
+    let mut mode = mode;
     let opts = with_run_budget(opts);
 
     // 1 — the run's staging, then the one collection the run hands on,
@@ -3321,7 +3523,22 @@ async fn converge_locked(
         eprintln!("{line}");
     }
 
-    let outcome = match settle_outbox(client, token, copy, mode).await {
+    // A reader's sync: an outbox it would resume is left standing, the run
+    // going on as a retrieval.
+    let settled = match settle_outbox(client, token, copy, mode).await {
+        Ok(OutboxStep::Resume(parent)) if mode == ConvergeMode::Publish => {
+            match may_publish(right, client, token, copy).await {
+                Ok(true) => Ok(OutboxStep::Resume(parent)),
+                Ok(false) => {
+                    mode = ConvergeMode::Retrieve { overwrite: false };
+                    Ok(OutboxStep::CarryOn)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        other => other,
+    };
+    let outcome = match settled {
         Err(err) => Err(err),
         Ok(OutboxStep::Resume(parent)) => match token {
             None => Err(CliError::AuthRequired),
@@ -3356,6 +3573,7 @@ async fn converge_locked(
                 Some(folder),
                 &root,
                 unlinked,
+                right,
             )
             .await
         }
@@ -3389,6 +3607,7 @@ async fn converge_from_resolution(
     folder: Option<Folder>,
     root: &FolderRoot,
     unlinked: bool,
+    right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     // 4
     let resolution = copy.resolution()?;
@@ -3413,6 +3632,11 @@ async fn converge_from_resolution(
         }
         match mode {
             ConvergeMode::Publish if standing.reviewed_tree.is_some() => {
+                // A reader's sync answers the reviewed resolution as a
+                // retrieval does.
+                if !may_publish(right, client, token, copy).await? {
+                    return Ok(SyncOutcome::ResolutionRequired(standing.clone(), None));
+                }
                 let token = token.ok_or(CliError::AuthRequired)?;
                 return publish_reviewed(
                     client, token, copy, opts, staging, None, folder, None, root,
@@ -3438,13 +3662,14 @@ async fn converge_from_resolution(
         root,
         resolution.clone(),
         unlinked,
+        right,
     )
     .await;
     match first {
         Err(_) if v2reads::take_restart(client) => {
             v2reads::drop_view_head(client);
             converge_from_head(
-                client, token, copy, mode, opts, staging, None, root, resolution, unlinked,
+                client, token, copy, mode, opts, staging, None, root, resolution, unlinked, right,
             )
             .await
         }
@@ -3466,6 +3691,7 @@ async fn converge_from_head(
     root: &FolderRoot,
     resolution: Option<Resolution>,
     unlinked: bool,
+    right: Option<&PublishRight>,
 ) -> Result<SyncOutcome, CliError> {
     // 5 — the one base read, held as its manifest for the written test
     // and as the `Base` every comparison reads.
@@ -3514,20 +3740,35 @@ async fn converge_from_head(
         held_root_identity(&copy.root, &copy.owner, &copy.name, base_manifest.as_ref());
     // u306 TR-01: a publication past the base holds it out alike where
     // neither side names it and it is the record a retrieval wrote.
-    let hold = holds_root_identity(
-        matches!(mode, ConvergeMode::Retrieve { .. }),
-        written,
-        &base.files,
-        &folder,
-        &head,
-    ) || mode == ConvergeMode::Publish
-        && publication_holds_root_identity(
-            held_identity,
-            base.commit.as_ref(),
+    let holds = |mode: ConvergeMode, folder: &Folder| {
+        holds_root_identity(
+            matches!(mode, ConvergeMode::Retrieve { .. }),
+            written,
             &base.files,
-            &folder,
+            folder,
             &head,
-        );
+        ) || mode == ConvergeMode::Publish
+            && publication_holds_root_identity(
+                held_identity,
+                base.commit.as_ref(),
+                &base.files,
+                folder,
+                &head,
+            )
+    };
+    let mut mode = mode;
+    let mut hold = holds(mode, &folder);
+    // A reader's sync: where the folder holds work a publication would
+    // send, a person who cannot publish converges as a retrieval, the
+    // hold decided again the retrieval way.
+    if mode == ConvergeMode::Publish
+        && right.is_some()
+        && publishes_local_work(copy, &folder, hold, &base.files, &head.files)
+        && !may_publish(right, client, token, copy).await?
+    {
+        mode = ConvergeMode::Retrieve { overwrite: false };
+        hold = holds(mode, &folder);
+    }
     let mut held: Option<String> = None;
     if hold {
         held = folder.hashes.get(ROOT_IDENTITY).cloned();
@@ -3606,7 +3847,16 @@ async fn converge_from_head(
         && head_holds_base_tree(&base.files, &head.files, &excluded)
     {
         return match mode {
-            ConvergeMode::Retrieve { .. } => Ok(SyncOutcome::NoChanges),
+            ConvergeMode::Retrieve { .. } => {
+                if let Some(right) = right
+                    && right.publishes() == Some(false)
+                {
+                    let base_files = without(&base.files, &excluded);
+                    let local = differing_paths(&folder.hashes, &base_files).len();
+                    right.keep(copy, local, Vec::new());
+                }
+                Ok(SyncOutcome::NoChanges)
+            }
             ConvergeMode::Publish => {
                 let token = token.ok_or(CliError::AuthRequired)?;
                 publish_reviewed(
@@ -3680,6 +3930,7 @@ async fn converge_from_head(
             written_root_identity: written,
             held_root_identity: held_identity,
             root,
+            right,
         },
         Some(folder),
     )
@@ -3744,6 +3995,7 @@ async fn finish_preparation(
             written_root_identity: written,
             held_root_identity: held_identity,
             root,
+            right: None,
         },
         folder,
     )
@@ -4423,6 +4675,7 @@ async fn take_in_disjoint_move(
             written_root_identity: written,
             held_root_identity: held_identity,
             root,
+            right: None,
         },
         None,
     )
@@ -4532,6 +4785,7 @@ async fn guard_refused(
             written_root_identity: written,
             held_root_identity: held_identity,
             root,
+            right: None,
         },
         None,
     )
@@ -4606,6 +4860,7 @@ async fn continue_locked(
             None,
             &root,
             false,
+            None,
         )
         .await;
     };
@@ -4623,6 +4878,7 @@ async fn continue_locked(
             None,
             &root,
             false,
+            None,
         )
         .await;
     }
@@ -4886,6 +5142,7 @@ mod tests {
                 written_root_identity: false,
                 held_root_identity: false,
                 root: &FolderRoot::whole(&copy.root),
+                right: None,
             },
             None,
         )
@@ -5432,6 +5689,7 @@ mod tests {
                 written_root_identity: false,
                 held_root_identity: false,
                 root: &FolderRoot::whole(&holder.root),
+                right: None,
             },
             None,
         )
@@ -5531,6 +5789,7 @@ mod tests {
                             written_root_identity: false,
                             held_root_identity: false,
                             root: &FolderRoot::of_scope(&folder.root, &scope, None),
+                            right: None,
                         },
                         None,
                     )

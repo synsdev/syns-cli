@@ -632,7 +632,9 @@ fn r10_a_masked_view_is_refreshed_by_its_tag() {
     env.fake.clear();
     ok(&sync(&env, &a));
     let log = env.fake.log();
-    assert_eq!(counted(&env), vec!["v2 tree"]);
+    // The identity file the pull wrote is work this sync publishes, so it
+    // reads the role first (item a-readers-sync-fails-at-every-turn-end).
+    assert_eq!(counted(&env), vec!["v2 tree", "v1 "]);
     assert_eq!(log[0].status, 304);
     assert!(
         log[0]
@@ -1452,11 +1454,19 @@ fn r18_base_contents_for_a_collision_in_one_batch() {
         "{}",
         String::from_utf8_lossy(&outs[1].stderr)
     );
-    // The sync: `changes`, the head's batch, and one batch at the base
-    // commit (the pull's own read first).
+    // The sync: `changes`, the head's batch, the role its local work asks
+    // for (item a-readers-sync-fails-at-every-turn-end), and one batch at
+    // the base commit (the pull's own read first).
     assert_eq!(
         env.fake.routes(),
-        vec!["v2 tree", "v2 read", "v2 changes", "v2 read", "v2 read"]
+        vec![
+            "v2 tree",
+            "v2 read",
+            "v2 changes",
+            "v2 read",
+            "v1 ",
+            "v2 read"
+        ]
     );
     let reads = env.fake.reads();
     let base = env.fake.with(|s| s.commits[0].sha.clone());

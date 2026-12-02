@@ -11,6 +11,7 @@ use serde_json::json;
 use serial_test::serial;
 use std::fs;
 use std::path::{Path, PathBuf};
+use syns_cli::auth::token::TokenStore;
 use syns_cli::push::hash::blob_sha1;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -578,11 +579,16 @@ fn positional_repository_leaves_its_own_identity_file_standing() {
 
 /// A positional retrieval ending on the resolution refusal still leaves
 /// the identity file at its write root, so the resolution commands run
-/// there resolve the repository they must continue.
+/// there resolve the repository they must continue. Signed in as the
+/// owner: a retrieval holding no credential keeps its side of a
+/// collision (item a-readers-sync-fails-at-every-turn-end).
 #[test]
 #[serial]
 fn positional_repository_ending_on_the_resolution_refusal_writes_the_identity_file_at_the_path() {
     let env = Env::new();
+    TokenStore::new(env.config_dir.path().join("credentials.json"))
+        .write_with_username("t", Some("alice"))
+        .unwrap();
     fs::create_dir_all(env.w.join("target")).unwrap();
     fs::write(env.w.join("target/a.md"), "local").unwrap();
     fs::create_dir_all(env.w.join("cwd")).unwrap();

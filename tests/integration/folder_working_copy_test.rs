@@ -108,6 +108,9 @@ struct State {
     versions_unnarrowed: bool,
     /// SPEC u292: the refusal the version list asked with `path` answers.
     path_versions_refusal: Option<(u16, &'static str)>,
+    /// The caller's role the record answers; below `write`, every push is
+    /// refused `403 forbidden` (item a-readers-sync-fails-at-every-turn-end).
+    role: Value,
 }
 
 impl State {
@@ -129,6 +132,7 @@ impl State {
             race_each_push: false,
             versions_unnarrowed: false,
             path_versions_refusal: None,
+            role: json!("owner"),
         }
     }
 
@@ -217,7 +221,7 @@ impl Respond for Server {
                 "owner": "alice", "name": "work", "description": null,
                 "commitSha": sha, "status": "active", "author": null, "tags": [],
                 "visibility": state.visibility, "forkedFrom": null, "forkCount": 0,
-                "fileCount": tree.len(), "role": null,
+                "fileCount": tree.len(), "role": state.role,
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
             }));
         }
@@ -401,6 +405,9 @@ fn versions_answer(state: &State, request: &Request) -> ResponseTemplate {
 }
 
 fn push_answer(state: &mut State, request: &Request) -> ResponseTemplate {
+    if state.role.is_null() || state.role == "read" {
+        return refusal(403, "forbidden");
+    }
     let body: Value = serde_json::from_slice(&request.body).expect("a push body");
     if state.race_each_push {
         let mut tree = state.commits[state.head].1.clone();
@@ -2969,7 +2976,7 @@ impl Respond for Other {
                 "owner": "bob", "name": "other", "description": null,
                 "commitSha": other_head(), "status": "active", "author": null, "tags": [],
                 "visibility": "public", "forkedFrom": null, "forkCount": 0,
-                "fileCount": 1, "role": null,
+                "fileCount": 1, "role": "write",
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
             })),
             ("PUT", "/push") => ResponseTemplate::new(200).set_body_json(json!({
@@ -3495,4 +3502,63 @@ fn a_moved_checkout_is_listed_at_once_when_a_folder_runs_first_and_follows_a_sec
     assert_eq!(one_document(&status), before);
     assert_eq!(shown_recovery(&d, &again.join(FOLDER)), recovery);
     left_homes_hold_their_lock_alone(&d);
+}
+
+/// A reader's sync (item a-readers-sync-fails-at-every-turn-end, R15): a
+/// reader in a scoped folder takes the head's change and keeps a new file,
+/// then keeps its side of a collision in the folder, the base kept for that
+/// path laid over the enclosing checkout; the owner's sync from there then
+/// answers resolution required rather than publishing the reader's bytes
+/// over the workspace's change.
+#[test]
+#[serial]
+fn a_readers_sync_inside_a_folder_keeps_its_work_and_its_collision() {
+    let d = Deployment::converged();
+    d.state().role = Value::Null;
+    write(&d.folder().join("notes.md"), "mine\n");
+    d.advance_head(&[(&in_folder("other.md"), Some("theirs\n"))]);
+    let mark = d.mark();
+
+    let out = d.run_in(&d.folder(), b"", &["sync"]);
+
+    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).lines().any(|line| line
+            == "warning: 1 local change(s) kept here, not published — you can read alice/work but not write to it"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(read(&d.folder().join("other.md")), "theirs\n");
+    assert_eq!(read(&d.folder().join("notes.md")), "mine\n");
+    assert!(d.pushes_since(mark).is_empty());
+
+    write(
+        &d.folder().join(".page/board.json"),
+        "{\"cards\":[\"mine\"]}\n",
+    );
+    d.advance_head(&[(
+        &in_folder(".page/board.json"),
+        Some("{\"cards\":[\"theirs\"]}\n"),
+    )]);
+    let out = d.run_in(&d.folder(), b"", &["sync"]);
+    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).lines().any(|line| line.ends_with(
+            "; kept your version of .page/board.json, which the workspace also changed"
+        )),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        read(&d.folder().join(".page/board.json")),
+        "{\"cards\":[\"mine\"]}\n"
+    );
+    assert!(d.pushes_since(mark).is_empty());
+
+    d.state().role = json!("owner");
+    std::fs::remove_file(d.folder().join("notes.md")).unwrap();
+    let mark = d.mark();
+    let out = d.run_in(&d.w, b"", &["sync"]);
+    assert_eq!(exit_of(&out), 4, "{}", stderr_of(&out));
+    assert!(d.pushes_since(mark).is_empty());
 }

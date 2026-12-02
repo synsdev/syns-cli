@@ -20,7 +20,8 @@ use crate::config::Config;
 use crate::errors::CliError;
 use crate::output::Output;
 use crate::push::converge::{
-    ConvergeMode, SyncOutcome, continue_resolution, converge, discard_resolution,
+    ConvergeMode, KeptWork, PublishRight, SyncOutcome, continue_resolution, converge_with,
+    discard_resolution,
 };
 use crate::push::reconcile::{CONFLICT_MARKERS, CollisionKind};
 use crate::push::smart::SmartPushOptions;
@@ -529,6 +530,32 @@ fn load_token(config: &Config) -> Result<String, CliError> {
         .ok_or(CliError::AuthRequired)
 }
 
+/// The line a sync by a person who cannot publish writes on the
+/// diagnostic stream where local work stands (item
+/// a-readers-sync-fails-at-every-turn-end): none where none stands.
+pub fn kept_work_line(kept: &KeptWork, signed_in: bool) -> Option<String> {
+    if kept.local == 0 && kept.collided.is_empty() {
+        return None;
+    }
+    let reason = if signed_in {
+        format!("you can read {} but not write to it", kept.repo)
+    } else {
+        "not signed in (syns login)".to_string()
+    };
+    let mut line = format!(
+        "warning: {} local change(s) kept here, not published — {reason}",
+        kept.local
+    );
+    if !kept.collided.is_empty() {
+        let _ = write!(
+            line,
+            "; kept your version of {}, which the workspace also changed",
+            kept.collided.join(", ")
+        );
+    }
+    Some(line)
+}
+
 // ---- syns sync --------------------------------------------------------
 
 /// Converge the working copy the working directory stands in, publishing
@@ -542,51 +569,82 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
     };
     let mut repo_id = format!("{owner}/{name}");
 
+    // A reader's sync (item a-readers-sync-fails-at-every-turn-end): a run
+    // holding no credential, or one whose person the repository admits
+    // below `write`, converges as a retrieval and keeps local work here.
+    let mut right = PublishRight::new();
+    let mut signed_in = true;
     let run = async {
         // 2
         let copy = open_copy(config, &cwd, &owner, &name, folder.as_ref())?;
         // 3
-        let token = load_token(config)?;
+        let token = TokenStore::new(config.credentials_path()).read()?;
+        signed_in = token.is_some();
+        let mode = match &token {
+            Some(_) => ConvergeMode::Publish,
+            None => {
+                right = PublishRight::signed_out();
+                ConvergeMode::Retrieve { overwrite: false }
+            }
+        };
         // 4
         // Roadmap 279: the head and the blobs through v2 where served.
         let client = SynsClient::new(config.server_url())?
             .bulk_reads()
-            .with_v2(RunReads::new(config, Some(&token)));
+            .with_v2(RunReads::new(config, token.as_deref()));
         ensure_copy_identity(&copy, &owner, &name)?;
-        let converged = converge(
+        let converged = converge_with(
             &client,
-            Some(&token),
+            token.as_deref(),
             &copy,
-            ConvergeMode::Publish,
+            mode,
             convergence_options_for(config, output),
+            &right,
         )
         .await;
         // SPEC u302 `cmd_sync` 2: an identity answering `NOT_FOUND` before
         // anything is written returns the folder to its holder where the
         // holder's file no longer names it, and the holder's copy converges.
-        match (converged, folder.as_ref()) {
-            (Err(err), Some(scope)) if scope.identity.is_some() && is_not_found(&err) => {
-                match return_to_holder(config.stores(), &client, Some(&token), scope).await? {
+        // A run holding no credential is answered not found by a
+        // repository it may not read: it asks for a sign-in instead.
+        match (converged, folder.as_ref(), token.as_deref()) {
+            (Err(err), _, None) if is_not_found(&err) || is_repo_not_found(&err) => {
+                Err(CliError::AuthRequired)
+            }
+            (Err(err), Some(scope), Some(token))
+                if scope.identity.is_some() && is_not_found(&err) =>
+            {
+                match return_to_holder(config.stores(), &client, Some(token), scope).await? {
                     Some(holder) => {
                         repo_id = holder.holder();
                         let copy = WorkingCopy::open_folder(config.stores(), &holder)?;
-                        converge(
+                        right = PublishRight::new();
+                        converge_with(
                             &client,
-                            Some(&token),
+                            Some(token),
                             &copy,
                             ConvergeMode::Publish,
                             convergence_options_for(config, output),
+                            &right,
                         )
                         .await
                     }
                     None => Err(err),
                 }
             }
-            (converged, _) => converged,
+            (converged, _, _) => converged,
         }
     };
 
     let ran = run.await;
+    if let Ok(SyncOutcome::Synced { .. } | SyncOutcome::NoChanges) = &ran
+        && right.publishes() == Some(false)
+        && let Some(line) = right
+            .kept()
+            .and_then(|kept| kept_work_line(&kept, signed_in))
+    {
+        eprintln!("{line}");
+    }
     match ran {
         Ok(outcome) => render_outcome(output, Some(&repo_id), outcome, None),
         Err(err) => render_error(output, Some(&repo_id), err),
@@ -596,6 +654,11 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
 /// Whether a refusal is `NOT_FOUND`.
 fn is_not_found(err: &CliError) -> bool {
     matches!(err, CliError::Api { status: Some(404), error, .. } if error == "not_found")
+}
+
+/// Whether a refusal is `REPO_NOT_FOUND`.
+fn is_repo_not_found(err: &CliError) -> bool {
+    matches!(err, CliError::Api { status: Some(404), error, .. } if error == "repo_not_found")
 }
 
 // ---- syns resolution --------------------------------------------------

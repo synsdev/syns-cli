@@ -2565,3 +2565,38 @@ fn a_shared_folders_own_name_whose_identity_file_is_withheld_names_the_repo_read
         d.targets()
     );
 }
+
+/// A reader's sync (item a-readers-sync-fails-at-every-turn-end, R15): a
+/// grantee holding `read` on the identity alone, an edit standing in its
+/// checkout, syncs at exit 0, publishing nothing, the role asked of the
+/// identity.
+#[test]
+#[serial]
+fn a_folder_only_readers_sync_keeps_its_edit() {
+    let d = Deployment::new();
+    write(&d.folder().join("document.html"), DOC);
+    d.record_base(H4);
+    write(&d.folder().join("document.html"), "<p>edited</p>\n");
+    let mut reader = record("alice", "docs-q3-plan", Some(H4), true);
+    reader["role"] = json!("read");
+    d.serves(
+        "GET",
+        IDENTITY,
+        ResponseTemplate::new(200).set_body_json(reader),
+    );
+
+    let out = d.run(&["sync"]);
+
+    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).lines().any(|line| line
+            == "warning: 1 local change(s) kept here, not published — you can read alice/docs-q3-plan but not write to it"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert!(d.pushes(IDENTITY).is_empty(), "{:?}", d.targets());
+    assert_eq!(
+        std::fs::read_to_string(d.folder().join("document.html")).unwrap(),
+        "<p>edited</p>\n"
+    );
+}

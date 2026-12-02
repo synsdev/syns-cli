@@ -290,7 +290,7 @@ impl Respond for Server {
                 "commitSha": head.map(|c| c.sha.clone()), "status": "active",
                 "author": null, "tags": [], "visibility": "public", "forkedFrom": null,
                 "forkCount": 0, "fileCount": head.map(|c| c.tree.len()).unwrap_or(0),
-                "role": null, "createdAt": "2026-01-01T00:00:00Z",
+                "role": "owner", "createdAt": "2026-01-01T00:00:00Z",
                 "updatedAt": "2026-01-01T00:00:00Z",
             }));
         }

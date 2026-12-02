@@ -6,8 +6,8 @@ use crate::errors::{BelongsRemedy, CliError, IdentityRemedy};
 use crate::output::Output;
 use crate::push::collector::{HELD_BYTES_BUDGET, HeldBytes};
 use crate::push::converge::{
-    ConvergeMode, FolderRoot, Staging, SyncOutcome, collect_in_place, converge, folder_root,
-    read_blobs, replace_file_whole,
+    ConvergeMode, FolderRoot, PublishRight, Staging, SyncOutcome, collect_in_place, converge_with,
+    folder_root, read_blobs, replace_file_whole,
 };
 use crate::push::working_copy::{WorkingCopy, left_out_here};
 use crate::read::run::RunReads;
@@ -415,7 +415,9 @@ pub async fn cmd_pull(
         message: format!("could not create target directory: {e}"),
     })?;
     let copy = WorkingCopy::open(config.stores(), &owner, &name, &target_dir)?;
-    let outcome = converge(
+    // A reader's retrieval keeps the local side of a collision (item
+    // a-readers-sync-fails-at-every-turn-end).
+    let outcome = converge_with(
         &client,
         token.as_deref(),
         &copy,
@@ -423,6 +425,7 @@ pub async fn cmd_pull(
             overwrite: overwrite_local,
         },
         convergence_options_for(config, output),
+        &PublishRight::new(),
     )
     .await?;
     // A pull in a folder is a use of it, a pull that changes nothing too:
@@ -520,7 +523,7 @@ async fn pull_into_folder(
         )
         .await
         .map(|()| None),
-        None => converge(
+        None => converge_with(
             &client,
             token.as_deref(),
             &copy,
@@ -528,6 +531,7 @@ async fn pull_into_folder(
                 overwrite: overwrite_local,
             },
             convergence_options_for(config, output),
+            &PublishRight::new(),
         )
         .await
         .map(Some),

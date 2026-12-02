@@ -48,6 +48,8 @@ struct RawRequest {
     body: Vec<u8>,
     /// Its `Syns-Lane` header, where it carried one (roadmap 271).
     lane: Option<String>,
+    /// Whether it carried a credential.
+    authorized: bool,
 }
 
 /// Reads one HTTP/1.1 request, or `None` where the peer closed first.
@@ -74,6 +76,9 @@ async fn read_raw_request(sock: &mut TcpStream) -> Option<RawRequest> {
         .iter()
         .find(|(k, _)| k.trim().eq_ignore_ascii_case("syns-lane"))
         .map(|(_, v)| v.trim().to_string());
+    let authorized = headers
+        .iter()
+        .any(|(k, _)| k.trim().eq_ignore_ascii_case("authorization"));
     let length = headers
         .iter()
         .find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length"))
@@ -92,6 +97,7 @@ async fn read_raw_request(sock: &mut TcpStream) -> Option<RawRequest> {
         target,
         body,
         lane,
+        authorized,
     })
 }
 
@@ -242,6 +248,12 @@ struct FakeRepo {
     busy: Option<(String, String, usize)>,
     /// Roadmap 277: when each request of `requests` arrived.
     arrived: Vec<std::time::Instant>,
+    /// A reader's sync: the role the record answers in place of `owner`,
+    /// every publication refused `403 forbidden` while it stands.
+    reader_role: Option<Value>,
+    /// A reader's sync: every request carrying no credential answered
+    /// `404 not_found`, as a private repository answers a stranger.
+    private: bool,
 }
 
 /// A writer landing in the folder while a run reads the head: each raw
@@ -303,6 +315,9 @@ impl FakeRepo {
         self.lanes
             .push((req.method.clone(), req.target.clone(), req.lane.clone()));
         self.arrived.push(std::time::Instant::now());
+        if self.private && !req.authorized {
+            return Some(Answer::json(404, error_body("not_found")));
+        }
         let (route, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
         let params: HashMap<String, String> = query
             .split('&')
@@ -352,6 +367,9 @@ impl FakeRepo {
                 }
                 Some(self.raw(&path, params.get("ref")))
             }
+            ("PUT", "push") if self.reader_role.is_some() => {
+                Some(Answer::json(403, error_body("forbidden")))
+            }
             ("PUT", "push") => {
                 if let Some((target, bytes)) = self.write_on_next_push.take() {
                     std::fs::write(target, bytes).unwrap();
@@ -399,7 +417,9 @@ impl FakeRepo {
                 "commitSha": self.commits.last().map(|(sha, _)| sha.clone()),
                 "status": "active", "author": null, "tags": [],
                 "visibility": "private", "forkedFrom": null, "forkCount": 0,
-                "fileCount": 0, "role": "owner", "sharedFolder": false,
+                "fileCount": 0,
+                "role": self.reader_role.clone().unwrap_or_else(|| json!("owner")),
+                "sharedFolder": false,
                 "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
             })
             .to_string(),
@@ -774,6 +794,28 @@ impl Fake {
     pub(crate) fn rewrite_on_push(&self, path: &str, text: &str) {
         self.repo.lock().unwrap().rewrite_on_push =
             Some((path.to_string(), text.as_bytes().to_vec()));
+    }
+
+    /// Answer the record with `role` (`null` or `read`) and refuse every
+    /// publication `403 forbidden`; `None` restores the owner.
+    pub(crate) fn admit_as(&self, role: Option<Value>) {
+        self.repo.lock().unwrap().reader_role = role;
+    }
+
+    /// Answer every request carrying no credential `404 not_found`.
+    pub(crate) fn make_private(&self) {
+        self.repo.lock().unwrap().private = true;
+    }
+
+    /// How many times the repository's record (`EP-get-repo`) was read.
+    pub(crate) fn record_reads(&self) -> usize {
+        self.repo
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|(method, target, _)| method == "GET" && target == "/api/v1/repos/alice/proj")
+            .count()
     }
 
     pub(crate) fn take_identity(&self) {
@@ -8040,4 +8082,444 @@ async fn convergence_publishes_no_deletion_of_twins_an_earlier_release_recorded_
         }
         assert_eq!(spelled_on_disk(&dir), disk, "{on_disk}");
     }
+}
+
+// ---- a reader's sync (item a-readers-sync-fails-at-every-turn-end) ------
+
+/// A checkout of `alice/proj` on a fake of its own, at a commit holding
+/// `files` beside the identity file, in a folder of its own.
+struct ReaderCheckout {
+    fake: Fake,
+    dir: PathBuf,
+    copy: WorkingCopy,
+    h0: String,
+    _folder: tempfile::TempDir,
+}
+
+async fn reader_checkout(e: &Env, files: &[(&str, &str)]) -> ReaderCheckout {
+    let fake = Fake::start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let dir = std::fs::canonicalize(folder.path()).unwrap();
+    let copy = e.copy(&dir);
+    let mut tree = files.to_vec();
+    tree.push((".syns.yaml", IDENTITY));
+    let h0 = fake.commit(&tree);
+    checkout(&fake, &copy, &h0);
+    ReaderCheckout {
+        fake,
+        dir,
+        copy,
+        h0,
+        _folder: folder,
+    }
+}
+
+/// The binary run in `dir` against `fake`, holding the environment's
+/// credential or none.
+async fn syns_at(fake: &Fake, dir: &Path, signed_in: bool, args: &[&str]) -> std::process::Output {
+    let uri = fake.uri.clone();
+    let cwd = dir.to_path_buf();
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        let signed_out = tempfile::tempdir().unwrap();
+        let mut command = assert_cmd::Command::cargo_bin("syns").unwrap();
+        command.env("SYNS_URL", uri).current_dir(cwd).args(&args);
+        if !signed_in {
+            command.env("SYNS_CONFIG_DIR", signed_out.path());
+        }
+        command.output().unwrap()
+    })
+    .await
+    .unwrap()
+}
+
+/// Every `warning:` line a run wrote on the diagnostic stream.
+fn warnings(output: &std::process::Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|line| line.starts_with("warning:"))
+        .map(str::to_string)
+        .collect()
+}
+
+fn exit_of(output: &std::process::Output) -> Option<i32> {
+    output.status.code()
+}
+
+fn told(output: &std::process::Output) -> String {
+    format!(
+        "exit {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+const SIGNED_OUT_WARNING: &str =
+    "local change(s) kept here, not published — not signed in (syns login)";
+const READER_WARNING: &str =
+    "local change(s) kept here, not published — you can read alice/proj but not write to it";
+
+/// R1, R2, R3: a signed-out sync of a public workspace answers no changes,
+/// takes a moved head, and keeps an edit with the signed-out warning, at
+/// exit 0 every time, publishing nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_signed_out_sync_converges_as_a_retrieval() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+
+    let unchanged = syns_at(&r.fake, &r.dir, false, &["sync", "--if-repo"]).await;
+    assert_eq!(exit_of(&unchanged), Some(0), "{}", told(&unchanged));
+    assert!(
+        String::from_utf8_lossy(&unchanged.stdout)
+            .contains("No changes — alice/proj is up to date"),
+        "{}",
+        told(&unchanged)
+    );
+    assert!(warnings(&unchanged).is_empty(), "{}", told(&unchanged));
+
+    let h1 = r.fake.commit_changes(&[("b.md", Some("b1\n"))]);
+    let moved = syns_at(&r.fake, &r.dir, false, &["sync"]).await;
+    assert_eq!(exit_of(&moved), Some(0), "{}", told(&moved));
+    assert_eq!(read(&r.dir, "b.md"), "b1\n");
+    assert_eq!(r.copy.base().unwrap().commit_sha(), Some(h1.as_str()));
+    assert!(warnings(&moved).is_empty(), "{}", told(&moved));
+
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    let edited = syns_at(&r.fake, &r.dir, false, &["sync"]).await;
+    assert_eq!(exit_of(&edited), Some(0), "{}", told(&edited));
+    assert_eq!(
+        warnings(&edited),
+        vec![format!("warning: 1 {SIGNED_OUT_WARNING}")],
+        "{}",
+        told(&edited)
+    );
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert_eq!(r.fake.head().0, h1);
+    assert!(r.fake.push_bodies().is_empty());
+    assert_eq!(r.fake.record_reads(), 0);
+}
+
+/// R4, R5: a reader with no role, and one with the read role, holding an
+/// edit and a new file while the head moves on another path: two syncs
+/// each exit 0, take the head's change, keep both local changes, warn,
+/// raise no resolution and publish nothing; each asks the role once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_sync_takes_the_head_and_keeps_local_work() {
+    let e = env().await;
+    for role in [Value::Null, json!("read")] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("b.md", "b0\n")]).await;
+        r.fake.admit_as(Some(role.clone()));
+        // A run with nothing to publish asks nothing more than before.
+        let idle = syns_at(&r.fake, &r.dir, true, &["sync", "--if-repo"]).await;
+        assert_eq!(exit_of(&idle), Some(0), "{}", told(&idle));
+        assert!(warnings(&idle).is_empty(), "{}", told(&idle));
+        assert_eq!(r.fake.record_reads(), 0, "{}", told(&idle));
+        write_files(&r.dir, &[("a.md", "mine\n"), ("new.md", "new\n")]);
+        let h1 = r.fake.commit_changes(&[("b.md", Some("b1\n"))]);
+
+        for run in 1..=2 {
+            let synced = syns_at(&r.fake, &r.dir, true, &["sync", "--if-repo"]).await;
+            let label = format!("role {role}, run {run}: {}", told(&synced));
+            assert_eq!(exit_of(&synced), Some(0), "{label}");
+            assert_eq!(
+                warnings(&synced),
+                vec![format!("warning: 2 {READER_WARNING}")],
+                "{label}"
+            );
+            assert_eq!(read(&r.dir, "b.md"), "b1\n", "{label}");
+            assert_eq!(read(&r.dir, "a.md"), "mine\n", "{label}");
+            assert_eq!(read(&r.dir, "new.md"), "new\n", "{label}");
+            assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+            assert_eq!(r.fake.head().0, h1, "{label}");
+            assert!(r.fake.push_bodies().is_empty(), "{label}");
+            assert_eq!(r.fake.record_reads(), run, "{label}");
+        }
+        let status = syns_at(&r.fake, &r.dir, true, &["status"]).await;
+        assert!(
+            !String::from_utf8_lossy(&status.stdout).contains("resolution required"),
+            "{}",
+            told(&status)
+        );
+    }
+}
+
+/// R6: a reader whose edited path the head also changes keeps its bytes
+/// there, takes the head's other change, and is told so on this run and
+/// the next; the base keeps the path's prior entry, so it stays a
+/// collision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_sync_keeps_its_side_of_a_collision() {
+    let e = env().await;
+    for role in [Value::Null, json!("read")] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+        r.fake.admit_as(Some(role.clone()));
+        write_files(&r.dir, &[("a.md", "mine\n")]);
+        let h1 = r
+            .fake
+            .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+
+        for run in 1..=2 {
+            let synced = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+            let label = format!("role {role}, run {run}: {}", told(&synced));
+            assert_eq!(exit_of(&synced), Some(0), "{label}");
+            assert_eq!(
+                warnings(&synced),
+                vec![format!(
+                    "warning: 1 {READER_WARNING}; kept your version of a.md, which the workspace also changed"
+                )],
+                "{label}"
+            );
+            assert_eq!(read(&r.dir, "a.md"), "mine\n", "{label}");
+            assert_eq!(read(&r.dir, "c.md"), "c1\n", "{label}");
+            assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+            let base = r.copy.base().unwrap();
+            assert_eq!(base.commit_sha(), Some(h1.as_str()), "{label}");
+            assert_eq!(
+                base.file_sha("a.md"),
+                Some(blob_sha1(b"a0\n").as_str()),
+                "{label}"
+            );
+            assert!(r.fake.push_bodies().is_empty(), "{label}");
+        }
+    }
+}
+
+/// R8: the session start's `syns pull --if-repo` meeting a reader's
+/// collision keeps the reader's bytes with no resolution and no warning,
+/// signed in (the role asked once it finds the collision) and signed out
+/// (asked of no one); the sync after it warns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_pull_keeps_its_side_of_a_collision() {
+    let e = env().await;
+    for signed_in in [true, false] {
+        let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+        r.fake.admit_as(Some(Value::Null));
+        write_files(&r.dir, &[("a.md", "mine\n")]);
+        let h1 = r
+            .fake
+            .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+
+        let pulled = syns_at(&r.fake, &r.dir, signed_in, &["pull", "--if-repo"]).await;
+        let label = format!("signed in {signed_in}: {}", told(&pulled));
+        assert_eq!(exit_of(&pulled), Some(0), "{label}");
+        assert!(warnings(&pulled).is_empty(), "{label}");
+        assert_eq!(read(&r.dir, "a.md"), "mine\n", "{label}");
+        assert_eq!(read(&r.dir, "c.md"), "c1\n", "{label}");
+        assert!(r.copy.resolution().unwrap().is_none(), "{label}");
+        let base = r.copy.base().unwrap();
+        assert_eq!(base.commit_sha(), Some(h1.as_str()), "{label}");
+        assert_eq!(
+            base.file_sha("a.md"),
+            Some(blob_sha1(b"a0\n").as_str()),
+            "{label}"
+        );
+        assert_eq!(r.fake.record_reads(), usize::from(signed_in), "{label}");
+
+        let synced = syns_at(&r.fake, &r.dir, signed_in, &["sync"]).await;
+        let label = format!("signed in {signed_in}: {}", told(&synced));
+        assert_eq!(exit_of(&synced), Some(0), "{label}");
+        let reason = if signed_in {
+            READER_WARNING
+        } else {
+            SIGNED_OUT_WARNING
+        };
+        assert_eq!(
+            warnings(&synced),
+            vec![format!(
+                "warning: 1 {reason}; kept your version of a.md, which the workspace also changed"
+            )],
+            "{label}"
+        );
+        assert!(r.fake.push_bodies().is_empty(), "{label}");
+    }
+}
+
+/// R13, R14: once the person may publish, a kept edit with no collision
+/// publishes, and a kept collision answers resolution required with the
+/// workspace's change not overwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_reader_granted_write_publishes_kept_work_and_reviews_a_kept_collision() {
+    let e = env().await;
+
+    // A kept edit, no collision: signed out first, then signed in.
+    let r = reader_checkout(&e, &[("a.md", "a0\n"), ("b.md", "b0\n")]).await;
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.fake.commit_changes(&[("b.md", Some("b1\n"))]);
+    let kept = syns_at(&r.fake, &r.dir, false, &["sync"]).await;
+    assert_eq!(exit_of(&kept), Some(0), "{}", told(&kept));
+    assert_eq!(
+        warnings(&kept),
+        vec![format!("warning: 1 {SIGNED_OUT_WARNING}")]
+    );
+    assert!(r.fake.push_bodies().is_empty());
+    let published = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&published), Some(0), "{}", told(&published));
+    assert!(warnings(&published).is_empty(), "{}", told(&published));
+    assert_eq!(r.fake.head().1["a.md"], "mine\n");
+    assert_eq!(r.fake.head().1["b.md"], "b1\n");
+
+    // A kept collision, then the role raised to `write`.
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    let h1 = r.fake.commit_changes(&[("a.md", Some("theirs\n"))]);
+    let kept = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&kept), Some(0), "{}", told(&kept));
+    r.fake.admit_as(None);
+    let reviewed = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&reviewed), Some(4), "{}", told(&reviewed));
+    let resolution = r.copy.resolution().unwrap().expect("a resolution");
+    assert!(
+        resolution.collisions.iter().any(|(path, _)| path == "a.md"),
+        "{resolution:?}"
+    );
+    assert!(r.fake.push_bodies().is_empty());
+    assert_eq!(r.fake.head().0, h1);
+    assert_eq!(r.fake.head().1["a.md"], "theirs\n");
+}
+
+/// R7: a reader in an empty workspace, after the pull that wrote its
+/// identity file, syncs at exit 0 with no warning and nothing sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_sync_in_an_empty_workspace_holds_the_pulled_identity_file() {
+    // The environment holds the credential and the state directories.
+    let _e = env().await;
+    for signed_in in [true, false] {
+        let fake = Fake::start().await;
+        fake.admit_as(Some(Value::Null));
+        let folder = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(folder.path()).unwrap();
+        let target = dir.display().to_string();
+
+        let pulled = syns_at(&fake, &dir, signed_in, &["pull", "alice/proj", &target]).await;
+        assert_eq!(exit_of(&pulled), Some(0), "{}", told(&pulled));
+        assert!(dir.join(".syns.yaml").exists());
+
+        let synced = syns_at(&fake, &dir, signed_in, &["sync", "--if-repo"]).await;
+        let label = format!("signed in {signed_in}: {}", told(&synced));
+        assert_eq!(exit_of(&synced), Some(0), "{label}");
+        assert!(warnings(&synced).is_empty(), "{label}");
+        assert!(fake.push_bodies().is_empty(), "{label}");
+    }
+}
+
+/// R12: a signed-out sync of a private workspace's folder still asks for
+/// a sign-in, an edit standing or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_signed_out_sync_of_a_private_workspace_asks_for_a_sign_in() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.make_private();
+    for edit in [false, true] {
+        if edit {
+            write_files(&r.dir, &[("a.md", "mine\n")]);
+        }
+        let synced = syns_at(&r.fake, &r.dir, false, &["sync"]).await;
+        assert_eq!(exit_of(&synced), Some(1), "{}", told(&synced));
+        assert!(
+            String::from_utf8_lossy(&synced.stderr)
+                .contains("authentication required — run 'syns login' first"),
+            "{}",
+            told(&synced)
+        );
+    }
+}
+
+/// R10: a writer's sync is as before: an edit publishes; a collision
+/// answers resolution required.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_writers_sync_publishes_as_before() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    let published = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&published), Some(0), "{}", told(&published));
+    assert!(warnings(&published).is_empty(), "{}", told(&published));
+    assert_eq!(r.fake.head().1["a.md"], "mine\n");
+    // A run holding local work asks the role once.
+    assert_eq!(r.fake.record_reads(), 1);
+
+    write_files(&r.dir, &[("a.md", "again\n")]);
+    r.fake.commit_changes(&[("a.md", Some("theirs\n"))]);
+    let collided = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&collided), Some(4), "{}", told(&collided));
+    assert_eq!(r.fake.head().1["a.md"], "theirs\n");
+}
+
+/// A writer demoted to `read` while an interrupted publication stands in
+/// the outbox: the sync leaves it unsent and converges as a retrieval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_sync_resumes_no_standing_publication() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.copy
+        .write_outbox(&Outbox {
+            parent_commit: Some(r.h0.clone()),
+            tree: folder_hashes(&r.dir),
+        })
+        .unwrap();
+
+    let synced = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+
+    assert_eq!(exit_of(&synced), Some(0), "{}", told(&synced));
+    assert_eq!(
+        warnings(&synced),
+        vec![format!("warning: 1 {READER_WARNING}")],
+        "{}",
+        told(&synced)
+    );
+    assert!(r.fake.push_bodies().is_empty());
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert_eq!(r.fake.record_reads(), 1);
+}
+
+/// R16: a reader's edits under edge names — led by a digit, by a dot,
+/// spelled beyond ASCII — are each kept and counted as the collector
+/// takes them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_readers_sync_counts_edge_names_as_the_collector_takes_them() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    let before = folder_hashes(&r.dir);
+    let names = ["1st.md", ".hidden.md", "\u{fc}n\u{ef}.md"];
+    for name in names {
+        write_files(&r.dir, &[(name, "mine\n")]);
+    }
+    let counted = differing_paths_of(&before, &folder_hashes(&r.dir));
+
+    let synced = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+
+    assert_eq!(exit_of(&synced), Some(0), "{}", told(&synced));
+    assert_eq!(
+        warnings(&synced),
+        vec![format!("warning: {counted} {READER_WARNING}")],
+        "{}",
+        told(&synced)
+    );
+    for name in names {
+        assert_eq!(read(&r.dir, name), "mine\n");
+    }
+    assert!(r.fake.push_bodies().is_empty());
+}
+
+fn differing_paths_of(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> usize {
+    a.keys()
+        .chain(b.keys())
+        .filter(|p| a.get(*p) != b.get(*p))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
 }
