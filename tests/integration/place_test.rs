@@ -1,11 +1,11 @@
-//! Binary-level behaviour of placing a template into a new folder and of
-//! turning its recorded checks on (SPEC u293 Tests).
+//! Binary-level behaviour of placing a template into a new folder (SPEC
+//! u293 Tests), which records none of the template's checks
+//! (copies-and-places-record-no-checks).
 //!
 //! Every binary row of that table stands here under the name the table
 //! gives it; `folder_identity_text_reads_back_through_the_folder_form`
 //! stands in the tests module of `src/repo/syns_yaml.rs` and
-//! `a_typed_path_is_checked_and_quoted_for_the_enable_command` in that of
-//! `src/commands/place.rs`. Each test drives one deployment of its own: a
+//! `a_typed_path_is_checked` in that of `src/commands/place.rs`. Each test drives one deployment of its own: a
 //! stateful mock answering `alice/work` and
 //! `bartsoj/syns-whiteboard-template` from the commits each holds, a
 //! config directory holding a credential, a cache directory, and the
@@ -96,19 +96,12 @@ fn template_tree(checks: &[&str]) -> Tree {
 }
 
 /// The folder identity file a placement of the fixture's template into
-/// `path` writes.
-fn placed_text(path: &str, checks: &[&str]) -> String {
-    let mut text = format!(
+/// `path` writes, whatever checks the template declares.
+fn placed_text(path: &str) -> String {
+    format!(
         "holder: alice/work\npath: {path}\ntemplate:\n  repo: {TEMPLATE}\n  version: 14\n  sha: {}\n",
         t(14)
-    );
-    if !checks.is_empty() {
-        text.push_str("  checks:\n");
-        for c in checks {
-            text.push_str(&format!("  - {c}\n"));
-        }
-    }
-    text
+    )
 }
 
 // ---- the mock deployment ----------------------------------------------
@@ -840,60 +833,42 @@ fn place_publishes_one_version_under_the_folder_and_writes_the_checkout() {
         document["template"],
         json!({"repo": TEMPLATE, "version": 14, "sha": t(14)})
     );
-    assert_eq!(document["checks"], json!([CHECK]));
-    assert_eq!(
-        document["enableChecks"],
-        json!("syns enable-checks clients/vela/q3-board")
-    );
+    assert!(document.get("checks").is_none(), "{document}");
+    assert!(document.get("enableChecks").is_none(), "{document}");
 }
 
+// copies-and-places-record-no-checks: the folder identity file records the
+// template, its version and its commit and no `checks` anywhere, whether
+// the template's root declares checks or not, and the report says nothing
+// of checks.
 #[test]
 #[serial]
-fn place_records_the_checks_not_turned_on_and_prints_them() {
-    let d = Deployment::fixture();
-    let mark = d.mark();
+fn place_records_no_checks_whatever_the_template_declares() {
+    for checks in [&[CHECK][..], &[]] {
+        let d = Deployment::over(h1_tree(), template_tree(checks));
+        let mark = d.mark();
 
-    let out = d.run_in(&d.w.join("sub"), &["place", TEMPLATE, FOLDER]);
+        let out = d.run_in(&d.w.join("sub"), &["place", TEMPLATE, FOLDER]);
 
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    let expected = placed_text(FOLDER, &[CHECK]);
-    assert_eq!(read(&d.folder().join(".syns.yaml")), expected);
-    let pushes = d.pushes_since(mark);
-    assert_eq!(
-        entry(&pushes[0], &in_folder(".syns.yaml"))["content"],
-        json!(expected)
-    );
-    assert_eq!(stdout_of(&out), format!("{CHECK}\n"));
-    let stderr = stderr_of(&out);
-    let placed = stderr
-        .find(&format!(
-            "placed {TEMPLATE} version 14 into {FOLDER} of {HOLDER}: version 43, commit {}",
-            h(2)
-        ))
-        .expect(&stderr);
-    let label = stderr
-        .find(&format!(
-            "checks recorded in {FOLDER}/.syns.yaml and not turned on, so none runs anywhere:"
-        ))
-        .expect(&stderr);
-    let turn_on = stderr
-        .find(&format!(
-            "turn them on for everyone working in {HOLDER} with: syns enable-checks {FOLDER}"
-        ))
-        .expect(&stderr);
-    assert!(placed < label && label < turn_on, "{stderr}");
-
-    let bare = Deployment::over(h1_tree(), template_tree(&[]));
-    let out = bare.run_in(&bare.w.join("sub"), &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    assert_eq!(stdout_of(&out), "");
-    assert!(
-        stderr_of(&out).contains(&format!("no checks recorded in {FOLDER}/.syns.yaml")),
-        "{}",
-        stderr_of(&out)
-    );
-    let identity = read(&bare.folder().join(".syns.yaml"));
-    assert!(!identity.contains("checks"), "{identity}");
+        assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
+        let expected = placed_text(FOLDER);
+        let written = read(&d.folder().join(".syns.yaml"));
+        assert_eq!(written, expected, "{checks:?}");
+        assert!(!written.contains("checks"), "{written}");
+        let pushes = d.pushes_since(mark);
+        assert_eq!(
+            entry(&pushes[0], &in_folder(".syns.yaml"))["content"],
+            json!(expected)
+        );
+        assert_eq!(stdout_of(&out), "", "{checks:?}");
+        assert_eq!(
+            stderr_of(&out).trim_end(),
+            format!(
+                "placed {TEMPLATE} version 14 into {FOLDER} of {HOLDER}: version 43, commit {}",
+                h(2)
+            )
+        );
+    }
 }
 
 #[test]
@@ -957,62 +932,72 @@ fn the_placed_folder_reads_as_converged_and_lists_its_files_alone() {
     assert!(!d.resolution_stands(&d.w));
 }
 
+/// The holder's next version adding `notes.md` to the folder, and an edit
+/// of `.page/index.html` in it on disk, so the folder's next sync
+/// prepares a review.
+fn behind(d: &Deployment, round: u32) {
+    d.state().advance(&[(
+        in_folder("notes.md"),
+        Some(format!("noted {round}\n").into_bytes()),
+    )]);
+    write(
+        &d.folder().join(".page/index.html"),
+        &format!("<p>edited {round}</p>\n"),
+    );
+}
+
+/// The folder's sync preparing a review and its continuation publishing
+/// the folder's paths alone, no check refusing it.
+fn review_lands(d: &Deployment) {
+    let mark = d.mark();
+    let sync = d.run_in(&d.folder(), &["sync"]);
+    assert_eq!(exit_of(&sync), 4, "{}", stderr_of(&sync));
+    let continued = d.run_in(&d.folder(), &["resolution", "continue"]);
+    assert_eq!(exit_of(&continued), 0, "{}", stderr_of(&continued));
+    let pushes = d.pushes_since(mark);
+    assert_eq!(pushes.len(), 1, "{pushes:?}");
+    for path in carried(&pushes[0]) {
+        assert!(path.starts_with(&format!("{FOLDER}/")), "{path}");
+    }
+}
+
+// copies-and-places-record-no-checks: a check the template's root declares
+// runs nowhere in the placed folder.
 #[test]
 #[serial]
-fn a_placed_folder_runs_its_checks_only_once_turned_on() {
-    for (check, second_continue) in [("exit 1", 4), (CHECK, 0)] {
-        let d = Deployment::over(h1_tree(), template_tree(&[check]));
-        d.pull_in(&d.w.clone());
-        let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-        assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
+fn a_placed_folder_runs_no_check_its_template_declares() {
+    let d = Deployment::over(h1_tree(), template_tree(&["exit 1"]));
+    d.pull_in(&d.w.clone());
+    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
+    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
 
-        let behind = |round: u32| {
-            d.state().advance(&[(
-                in_folder("notes.md"),
-                Some(format!("noted {round}\n").into_bytes()),
-            )]);
-            write(
-                &d.folder().join(".page/index.html"),
-                &format!("<p>edited {round}</p>\n"),
-            );
-        };
+    behind(&d, 1);
+    review_lands(&d);
+}
 
-        behind(1);
-        let mark = d.mark();
-        let sync = d.run_in(&d.folder(), &["sync"]);
-        assert_eq!(exit_of(&sync), 4, "{check}: {}", stderr_of(&sync));
-        let continued = d.run_in(&d.folder(), &["resolution", "continue"]);
-        assert_eq!(exit_of(&continued), 0, "{check}: {}", stderr_of(&continued));
-        let pushes = d.pushes_since(mark);
-        assert_eq!(pushes.len(), 1, "{check}: {pushes:?}");
-        for path in carried(&pushes[0]) {
-            assert!(path.starts_with(&format!("{FOLDER}/")), "{path}");
-        }
+// copies-and-places-record-no-checks: a `checks` list standing inside a
+// folder's `template` mapping, as an earlier placement wrote it, is an
+// unknown key: the folder is read as ever, nothing refused, nothing run,
+// and the file left as it stands.
+#[test]
+#[serial]
+fn a_template_checks_key_standing_in_a_folder_is_neither_refused_nor_run() {
+    const RECORDED: &str = "holder: alice/work\npath: clients/vela/q3-board\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - exit 1\n";
+    let mut holder = h1_tree();
+    holder.insert(in_folder(".page/index.html"), INDEX_14.as_bytes().to_vec());
+    holder.insert(in_folder(".page/logo.png"), LOGO.to_vec());
+    holder.insert(in_folder(".syns.yaml"), RECORDED.as_bytes().to_vec());
+    let d = Deployment::over(holder, template_tree(&[]));
+    d.pull_in(&d.w.clone());
+    d.pull_in(&d.folder());
 
-        let enabled = d.run_in(&d.folder(), &["enable-checks"]);
-        assert_eq!(exit_of(&enabled), 0, "{check}: {}", stderr_of(&enabled));
+    let status = d.run_in(&d.folder(), &["--json", "status"]);
+    assert_eq!(exit_of(&status), 0, "{}", stderr_of(&status));
+    assert_eq!(one_document(&status)["workingCopyState"], "converged");
 
-        behind(2);
-        let mark = d.mark();
-        let sync = d.run_in(&d.folder(), &["sync"]);
-        assert_eq!(exit_of(&sync), 4, "{check}: {}", stderr_of(&sync));
-        let continued = d.run_in(&d.folder(), &["resolution", "continue"]);
-        assert_eq!(
-            exit_of(&continued),
-            second_continue,
-            "{check}: {}",
-            stderr_of(&continued)
-        );
-        let pushes = d.pushes_since(mark);
-        if second_continue == 0 {
-            assert_eq!(pushes.len(), 1, "{check}: {pushes:?}");
-            for path in carried(&pushes[0]) {
-                assert!(path.starts_with(&format!("{FOLDER}/")), "{path}");
-            }
-        } else {
-            assert!(pushes.is_empty(), "{check}: {pushes:?}");
-        }
-    }
+    behind(&d, 1);
+    review_lands(&d);
+    assert_eq!(read(&d.folder().join(".syns.yaml")), RECORDED);
 }
 
 #[test]
@@ -1388,44 +1373,6 @@ fn an_enclosing_folder_publishes_its_own_edit_after_a_placement_without_review()
     assert!(!d.resolution_stands(&vela));
 }
 
-/// Not a `SPEC.md` Tests row: `cmd_enable_checks` 9's laying, which the
-/// rows' runs do not observe. After the checks are turned on, the folder
-/// and the holder checkout each publish their own edit at the landed
-/// commit, no review prepared.
-#[test]
-#[serial]
-fn edits_after_turning_checks_on_publish_without_review() {
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    let enabled = d.run_in(&d.folder(), &["enable-checks"]);
-    assert_eq!(exit_of(&enabled), 0, "{}", stderr_of(&enabled));
-    let landed = d.holder_head();
-
-    write(&d.folder().join(".page/index.html"), "<p>edited</p>\n");
-    let mark = d.mark();
-    let sync = d.run_in(&d.folder(), &["--json", "sync"]);
-    assert_eq!(exit_of(&sync), 0, "{}", stderr_of(&sync));
-    let pushes = d.pushes_since(mark);
-    assert_eq!(pushes.len(), 1, "{pushes:?}");
-    assert_eq!(pushes[0]["parentSha"], json!(landed));
-
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    let enabled = d.run_in(&d.w, &["enable-checks", FOLDER]);
-    assert_eq!(exit_of(&enabled), 0, "{}", stderr_of(&enabled));
-    let landed = d.holder_head();
-    write(&d.w.join("README.md"), "# work, edited\n");
-    let mark = d.mark();
-    let sync = d.run_in(&d.w, &["--json", "sync"]);
-    assert_eq!(exit_of(&sync), 0, "{}", stderr_of(&sync));
-    let pushes = d.pushes_since(mark);
-    assert_eq!(pushes.len(), 1, "{pushes:?}");
-    assert_eq!(pushes[0]["parentSha"], json!(landed));
-    assert!(!d.resolution_stands(&d.w));
-}
-
 #[test]
 #[serial]
 fn place_is_refused_before_any_request_without_a_path_a_credential_or_a_checkout() {
@@ -1511,9 +1458,12 @@ fn a_template_path_or_byte_the_tree_does_not_vouch_for_is_refused() {
     assert_eq!(snapshot(&d.w), before);
 }
 
+// copies-and-places-record-no-checks: the template's own identity file is
+// neither read nor carried, so one that parses as no form places all the
+// same.
 #[test]
 #[serial]
-fn a_template_identity_file_that_does_not_parse_is_refused() {
+fn a_template_identity_file_is_never_read() {
     let mut broken = template_tree(&[]);
     broken.insert(".syns.yaml".into(), b"checks: [".to_vec());
     let d = Deployment::over(h1_tree(), broken);
@@ -1521,187 +1471,43 @@ fn a_template_identity_file_that_does_not_parse_is_refused() {
 
     let out = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
 
-    assert_eq!(exit_of(&out), 1, "{}", stderr_of(&out));
-    assert!(
-        stderr_of(&out).starts_with(&format!(
-            "error: invalid .syns.yaml in {TEMPLATE} at version 14: "
-        )),
-        "{}",
-        stderr_of(&out)
-    );
-    assert!(d.pushes_since(mark).is_empty());
-}
-
-#[test]
-#[serial]
-fn enable_checks_publishes_the_recorded_checks_for_everyone() {
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    let mark = d.mark();
-
-    let out = d.run_in(&d.w.join("sub"), &["--json", "enable-checks", FOLDER]);
-
     assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
+    let raw_identity = format!("/api/v1/repos/{TEMPLATE}/raw/.syns.yaml");
+    for r in d.requests_since(mark) {
+        assert_ne!(decoded(r.url.path()), raw_identity, "{}", r.url);
+    }
     let pushes = d.pushes_since(mark);
     assert_eq!(pushes.len(), 1, "{pushes:?}");
-    assert_eq!(pushes[0]["parentSha"], json!(h(2)));
-    assert!(pushes[0].get("deletions").is_none(), "{}", pushes[0]);
-    assert_eq!(carried(&pushes[0]), vec![in_folder(".syns.yaml")]);
-    let expected = format!("{}checks:\n- {CHECK}\n", placed_text(FOLDER, &[CHECK]));
-    assert_eq!(
-        entry(&pushes[0], &in_folder(".syns.yaml"))["content"],
-        json!(expected)
-    );
-    assert_eq!(read(&d.folder().join(".syns.yaml")), expected);
-    let document = one_document(&out);
-    assert_eq!(document["holder"], json!(HOLDER));
-    assert_eq!(document["path"], json!(FOLDER));
-    assert_eq!(document["enabled"], json!([CHECK]));
-    assert_eq!(document["version"], json!(44));
-    assert_eq!(document["commitSha"], json!(h(3)));
-
-    let status = d.run_in(&d.folder(), &["--json", "status"]);
-    assert_eq!(exit_of(&status), 0, "{}", stderr_of(&status));
-    assert_eq!(one_document(&status)["workingCopyState"], "converged");
-    let mark = d.mark();
-    let sync = d.run_in(&d.w, &["--json", "sync"]);
-    assert_eq!(exit_of(&sync), 0, "{}", stderr_of(&sync));
-    assert!(d.pushes_since(mark).is_empty());
-    assert!(!d.resolution_stands(&d.w));
+    assert_eq!(carried(&pushes[0]), placed_files());
+    assert_eq!(read(&d.folder().join(".syns.yaml")), placed_text(FOLDER));
 }
 
-/// CR1-2: turning checks on at a head another push moved leaves the
-/// checkout's base standing at the commit it recorded, so the next sync
-/// retrieves what that push changed.
+// copies-and-places-record-no-checks: `syns enable-checks` is gone. The
+// help lists no such command, and the argument parser refuses it as an
+// unknown subcommand before any request.
 #[test]
 #[serial]
-fn enable_checks_over_a_moved_head_leaves_the_checkout_base_standing() {
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    d.state()
-        .races
-        .push_back(vec![("README.md".into(), Some(b"# raced\n".to_vec()))]);
-    let mark = d.mark();
-
-    let out = d.run_in(&d.w, &["enable-checks", FOLDER]);
-
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    assert_eq!(d.pushes_since(mark).len(), 2);
-    let sync = d.run_in(&d.w, &["--json", "sync"]);
-    assert_eq!(exit_of(&sync), 0, "{}", stderr_of(&sync));
-    assert_eq!(read(&d.w.join("README.md")), "# raced\n");
-}
-
-#[test]
-#[serial]
-fn enable_checks_keeps_every_key_a_hand_edit_wrote() {
-    const HAND: &str = "# kept by hand\nnote: kept\nholder: alice/work\npath: clients/vela/q3-board\nchecks: [exit 0]\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - test ! -d clients\n";
-    let mut holder = h1_tree();
-    holder.insert(in_folder(".page/index.html"), INDEX_14.as_bytes().to_vec());
-    holder.insert(in_folder(".page/logo.png"), LOGO.to_vec());
-    holder.insert(in_folder(".syns.yaml"), HAND.as_bytes().to_vec());
-    let d = Deployment::over(holder, template_tree(&[CHECK]));
-    d.pull_in(&d.w.clone());
-    d.pull_in(&d.folder());
-    let head = d.holder_head();
-    let mark = d.mark();
-
-    let out = d.run_in(&d.w, &["--json", "enable-checks", FOLDER]);
-
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    let pushes = d.pushes_since(mark);
-    assert_eq!(pushes.len(), 1, "{pushes:?}");
-    assert_eq!(pushes[0]["parentSha"], json!(head));
-    assert_eq!(carried(&pushes[0]), vec![in_folder(".syns.yaml")]);
-    let expected = "note: kept\nholder: alice/work\npath: clients/vela/q3-board\nchecks:\n- exit 0\n- test ! -d clients\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - test ! -d clients\n";
-    assert_eq!(
-        entry(&pushes[0], &in_folder(".syns.yaml"))["content"],
-        json!(expected)
-    );
-    assert_eq!(read(&d.folder().join(".syns.yaml")), expected);
-    assert_eq!(one_document(&out)["enabled"], json!([CHECK]));
-}
-
-#[test]
-#[serial]
-fn enable_checks_in_the_folder_turns_on_only_what_waits() {
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    let page = d.folder().join(".page");
-    let none_waits = format!("no check recorded in {FOLDER}/.syns.yaml waits to be turned on");
-
-    let mark = d.mark();
-    let first = d.run_in(&page, &["enable-checks"]);
-    assert_eq!(exit_of(&first), 0, "{}", stderr_of(&first));
-    let pushes = d.pushes_since(mark);
-    assert_eq!(pushes.len(), 1, "{pushes:?}");
-    assert_eq!(carried(&pushes[0]), vec![in_folder(".syns.yaml")]);
-    assert_eq!(stdout_of(&first), format!("{CHECK}\n"));
-
-    let mark = d.mark();
-    let second = d.run_in(&page, &["enable-checks"]);
-    assert_eq!(exit_of(&second), 0, "{}", stderr_of(&second));
-    assert!(d.requests_since(mark).is_empty());
-    assert_eq!(stderr_of(&second).trim_end(), none_waits);
-
-    let bare = Deployment::over(h1_tree(), template_tree(&[]));
-    let placed = bare.run_in(&bare.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    let mark = bare.mark();
-    let third = bare.run_in(&bare.folder(), &["enable-checks"]);
-    assert_eq!(exit_of(&third), 0, "{}", stderr_of(&third));
-    assert!(bare.requests_since(mark).is_empty());
-    assert_eq!(stderr_of(&third).trim_end(), none_waits);
-}
-
-#[test]
-#[serial]
-fn enable_checks_is_refused_outside_a_placed_folder_or_over_unpublished_work() {
+fn enable_checks_is_no_command() {
     let d = Deployment::fixture();
-    write(
-        &d.w.join("clients/q2/.syns.yaml"),
-        "holder: alice/work\npath: clients/q2\n",
+
+    let help = d.run_in(&d.w, &["--help"]);
+    assert_eq!(exit_of(&help), 0, "{}", stderr_of(&help));
+    assert!(
+        !stdout_of(&help).contains("enable-checks"),
+        "{}",
+        stdout_of(&help)
     );
-    for (args, named) in [
-        (vec!["enable-checks", "clients/q2"], d.w.join("clients/q2")),
-        (vec!["enable-checks"], d.w.clone()),
-    ] {
+    for args in [vec!["enable-checks"], vec!["enable-checks", FOLDER]] {
         let out = d.run_in(&d.w, &args);
-        assert_eq!(exit_of(&out), 1, "{args:?}: {}", stderr_of(&out));
-        assert_eq!(
-            stderr_of(&out).trim_end(),
-            format!(
-                "error: configuration error: {} holds no folder placed from a template; syns enable-checks turns on only the checks syns place recorded",
-                named.display()
-            )
+        assert_eq!(exit_of(&out), 2, "{args:?}: {}", stderr_of(&out));
+        assert!(
+            stderr_of(&out).starts_with("error: unrecognized subcommand 'enable-checks'"),
+            "{args:?}: {}",
+            stderr_of(&out)
         );
     }
     assert!(d.requests().is_empty());
-
-    let d = Deployment::converged();
-    let placed = d.run_in(&d.w, &["place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&placed), 0, "{}", stderr_of(&placed));
-    write(&d.folder().join(".page/index.html"), "<p>edited</p>\n");
-    let identity = read(&d.folder().join(".syns.yaml"));
-    let mark = d.mark();
-    let out = d.run_in(&d.w, &["enable-checks", FOLDER]);
-    assert_eq!(exit_of(&out), 1, "{}", stderr_of(&out));
-    let stderr = stderr_of(&out);
-    assert!(
-        stderr.contains("holds unpublished local changes for"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(&d.folder().display().to_string()),
-        "{stderr}"
-    );
-    assert!(d.pushes_since(mark).is_empty());
-    assert_eq!(read(&d.folder().join(".syns.yaml")), identity);
 }
-
 // SPEC u298 Tests, `snapshot_and_placement_never_write_the_in_root_home`.
 #[test]
 #[serial]
@@ -1785,7 +1591,7 @@ fn place_into_the_state_home_sends_nothing() {
     assert_eq!(snapshot(&d.w), before);
 }
 
-// ---- u304: placing and turning on past a holder version -----------------
+// ---- u304: placing past a holder version ---------------------------------
 
 const VELA_YAML: &str = "holder: alice/work\npath: clients/vela\n";
 
@@ -1964,78 +1770,4 @@ fn a_placement_advances_an_enclosing_folder_whose_folder_did_not_move() {
         "{files:?}"
     );
     write_lands(&d, &vela, "notes.md", &placed);
-}
-
-/// The turning-on of `path`'s checks from `dir`, answering the commit it
-/// landed.
-fn turn_on(d: &Deployment, dir: &Path, path: &str) -> String {
-    let out = d.run_in(dir, &["--json", "enable-checks", path]);
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    d.holder_head()
-}
-
-// SPEC u304 Tests, the row of this name.
-#[test]
-#[serial]
-fn turning_checks_on_past_a_holder_version_lays_the_file_over_a_behind_checkout() {
-    let d = Deployment::converged();
-    let out = d.run_in(&d.w, &["--json", "place", TEMPLATE, FOLDER]);
-    assert_eq!(exit_of(&out), 0, "{}", stderr_of(&out));
-    let placed = d.holder_head();
-    d.state().advance(&changing("README.md", "# raced\n"));
-
-    let enabled = turn_on(&d, &d.w, FOLDER);
-
-    let (commit, files) = d.base_at(&d.w);
-    assert_eq!(commit, placed);
-    let turned_on = std::fs::read(d.folder().join(".syns.yaml")).expect("turned on");
-    assert_eq!(
-        files.get(&in_folder(".syns.yaml")),
-        Some(&blob_sha1(&turned_on))
-    );
-    write_lands(&d, &d.w, "top.md", &enabled);
-}
-
-/// The budget deployment with the template placed at `board` from
-/// `U/budget`, then the holder's next version made of `changes`;
-/// answering the placed commit.
-fn budget_placed_then(d: &Deployment, changes: &[(String, Option<Vec<u8>>)]) -> String {
-    let (commit, _, placed) = place_board(d);
-    assert_eq!(commit, placed, "the placement advanced U/budget");
-    d.state().advance(changes);
-    placed
-}
-
-// SPEC u304 Tests, the row of this name.
-#[test]
-#[serial]
-fn turning_checks_on_past_a_holder_version_advances_an_enclosing_folder_whose_folder_did_not_move()
-{
-    let d = Deployment::budget();
-    budget_placed_then(&d, &changing("README.md", "# raced\n"));
-
-    let enabled = turn_on(&d, &d.budget_dir(), "board");
-
-    let (commit, files) = d.base_at(&d.budget_dir());
-    assert_eq!(commit, enabled);
-    let turned_on = std::fs::read(d.budget_dir().join("board/.syns.yaml")).expect("turned on");
-    assert_eq!(files.get("board/.syns.yaml"), Some(&blob_sha1(&turned_on)));
-    write_lands(&d, &d.budget_dir(), "document.html", &enabled);
-}
-
-// SPEC u304 Tests, the row of this name.
-#[test]
-#[serial]
-fn turning_checks_on_past_a_version_changing_an_enclosing_folder_lays_the_file_and_keeps_its_commit()
- {
-    let d = Deployment::budget();
-    let placed = budget_placed_then(&d, &changing("budget/document.html", "<p>raced</p>\n"));
-
-    let enabled = turn_on(&d, &d.budget_dir(), "board");
-
-    let (commit, files) = d.base_at(&d.budget_dir());
-    assert_eq!(commit, placed);
-    let turned_on = std::fs::read(d.budget_dir().join("board/.syns.yaml")).expect("turned on");
-    assert_eq!(files.get("board/.syns.yaml"), Some(&blob_sha1(&turned_on)));
-    write_lands(&d, &d.budget_dir(), "document.html", &enabled);
 }

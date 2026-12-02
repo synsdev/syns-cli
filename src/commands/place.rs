@@ -1,9 +1,9 @@
 //! `syns place OWNER/NAME PATH [--version N]` (SPEC u293): one version of
 //! the holder adding a new folder that carries a template's files byte for
-//! byte beside a folder identity file recording the template, its version
-//! and its checks not turned on, the same files written to disk where the
-//! run stands, and every base of the copies over them laid at that
-//! version.
+//! byte beside a folder identity file recording the template and its
+//! version and no checks (copies-and-places-record-no-checks), the same
+//! files written to disk where the run stands, and every base of the
+//! copies over them laid at that version.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,7 @@ use crate::repo::folder::{
     FolderScope, current_dir, folder_checkout, place_under, resolve_folder_scope,
 };
 use crate::repo::identity::identity_head;
-use crate::repo::syns_yaml::{
-    TemplateOrigin, declared_checks, folder_identity_text, nearest_identity,
-};
+use crate::repo::syns_yaml::{TemplateOrigin, folder_identity_text, nearest_identity};
 use crate::write::{ProvenanceOptions, classify_content, push_file_entry, with_parent_sha};
 
 const SYNS_YAML: &str = ".syns.yaml";
@@ -93,13 +91,6 @@ pub fn not_readable_line(template: &str) -> String {
     format!("not_found: {template} is no repository you can read")
 }
 
-/// The malformed-template refusal.
-pub fn malformed_template_refusal(template: &str, version: u32, reason: &str) -> CliError {
-    CliError::Io {
-        message: format!("invalid .syns.yaml in {template} at version {version}: {reason}"),
-    }
-}
-
 /// What a placement landed as, every line naming it reading it from here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Landed {
@@ -150,37 +141,6 @@ pub fn placed_line(landed: &Landed) -> String {
         landed.version,
         landed.sha
     )
-}
-
-/// The label standing ahead of the recorded commands.
-pub fn not_turned_on_line(path: &str) -> String {
-    format!("checks recorded in {path}/.syns.yaml and not turned on, so none runs anywhere:")
-}
-
-/// The line standing after the recorded commands.
-pub fn turn_on_line(holder: &str, enable: &str) -> String {
-    format!("turn them on for everyone working in {holder} with: {enable}")
-}
-
-/// The line written where the template recorded no check.
-pub fn no_checks_line(path: &str) -> String {
-    format!("no checks recorded in {path}/.syns.yaml")
-}
-
-/// The enable command for `path` (SPEC u293 Contract Surface, the enable
-/// command): `path` as given where it holds only ASCII letters, digits,
-/// `.`, `_`, `-` and `/`, and otherwise single-quoted with each `'`
-/// written `'\''`, so a POSIX shell reads it back as one word.
-pub fn enable_command(path: &str) -> String {
-    let plain = !path.is_empty()
-        && path
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'));
-    if plain {
-        format!("syns enable-checks {path}")
-    } else {
-        format!("syns enable-checks '{}'", path.replace('\'', "'\\''"))
-    }
 }
 
 /// A typed folder path, its trailing `/` removed, refused under the path
@@ -488,25 +448,8 @@ pub async fn cmd_place(
         return Err(nested_identity_refusal(&template, template_version, nested));
     }
 
-    // 13 — the checks the template's own identity file declares.
-    let mut checks = Vec::new();
-    if files.iter().any(|(served, _)| served == SYNS_YAML) {
-        let raw = client
-            .get_raw(
-                &template,
-                Some(&token),
-                SYNS_YAML,
-                Some(&template_sha),
-                None,
-            )
-            .await?;
-        let text = String::from_utf8(raw.bytes)
-            .map_err(|e| malformed_template_refusal(&template, template_version, &e.to_string()))?;
-        checks = declared_checks(&text)
-            .map_err(|reason| malformed_template_refusal(&template, template_version, &reason))?;
-    }
-
-    // 14 — every other file's bytes, each vouched for by its tree entry.
+    // 14 — every file's bytes but the template's own identity file, which
+    // is neither read nor carried, each vouched for by its tree entry.
     let mut placed = Vec::new();
     for (served, sha) in files.into_iter().filter(|(served, _)| served != SYNS_YAML) {
         let raw = client
@@ -531,7 +474,6 @@ pub async fn cmd_place(
         repo: template.clone(),
         version: template_version,
         sha: template_sha.clone(),
-        checks,
     };
     let identity = folder_identity_text(&holder, &repository_path, &origin);
     let mut entries = Vec::with_capacity(placed.len() + 1);
@@ -659,7 +601,6 @@ pub async fn cmd_place(
     .await?;
 
     // 19 — the document, or the report.
-    let enable = enable_command(&path);
     if output.is_json() {
         let mut document = raw;
         if let Some(map) = document.as_object_mut() {
@@ -673,29 +614,11 @@ pub async fn cmd_place(
                     "sha": template_sha,
                 }),
             );
-            map.insert("checks".into(), origin.checks.clone().into());
-            map.insert(
-                "enableChecks".into(),
-                if origin.checks.is_empty() {
-                    serde_json::Value::Null
-                } else {
-                    enable.clone().into()
-                },
-            );
         }
         output.json(&document);
         return Ok(());
     }
     eprintln!("{}", placed_line(&landed));
-    if origin.checks.is_empty() {
-        eprintln!("{}", no_checks_line(&repository_path));
-    } else {
-        eprintln!("{}", not_turned_on_line(&repository_path));
-        for command in &origin.checks {
-            println!("{command}");
-        }
-        eprintln!("{}", turn_on_line(&holder, &enable));
-    }
     Ok(())
 }
 
@@ -885,7 +808,7 @@ mod tests {
 
     // SPEC u293 Tests, the row of this name.
     #[test]
-    fn a_typed_path_is_checked_and_quoted_for_the_enable_command() {
+    fn a_typed_path_is_checked() {
         assert_eq!(placement_path("a/b/").unwrap(), "a/b");
         for typed in [
             "", "/a", "a//b", "a/./b", "a/../b", "a/.git/b", "a/\tb", "/", "..",
@@ -900,11 +823,6 @@ mod tests {
                 Ok(path) => panic!("{typed:?} was admitted as {path:?}"),
             }
         }
-        assert_eq!(enable_command("a/b"), "syns enable-checks a/b");
-        assert_eq!(
-            enable_command("q3 #2's"),
-            "syns enable-checks 'q3 #2'\\''s'"
-        );
     }
 
     // SPEC u300 Tests, the row of this name.
@@ -968,10 +886,6 @@ mod tests {
             "not_found: bartsoj/syns-whiteboard-template is no repository you can read"
         );
         assert_eq!(
-            malformed_template_refusal(template, 14, "bad").to_string(),
-            "invalid .syns.yaml in bartsoj/syns-whiteboard-template at version 14: bad"
-        );
-        assert_eq!(
             unwritten_folder_refusal(&landed(), Path::new("/w/q3"), "denied", Path::new("/w"))
                 .to_string(),
             "placed bartsoj/syns-whiteboard-template into clients/vela/q3-board as version 43 of alice/work, commit h2, but could not write /w/q3: denied \u{2014} syns pull at /w retrieves it"
@@ -983,18 +897,6 @@ mod tests {
         assert_eq!(
             placed_line(&landed()),
             "placed bartsoj/syns-whiteboard-template version 14 into clients/vela/q3-board of alice/work: version 43, commit h2"
-        );
-        assert_eq!(
-            not_turned_on_line("clients/vela/q3-board"),
-            "checks recorded in clients/vela/q3-board/.syns.yaml and not turned on, so none runs anywhere:"
-        );
-        assert_eq!(
-            turn_on_line("alice/work", "syns enable-checks clients/vela/q3-board"),
-            "turn them on for everyone working in alice/work with: syns enable-checks clients/vela/q3-board"
-        );
-        assert_eq!(
-            no_checks_line("clients/vela/q3-board"),
-            "no checks recorded in clients/vela/q3-board/.syns.yaml"
         );
     }
 }

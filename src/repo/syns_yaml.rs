@@ -174,16 +174,12 @@ pub fn declared_checks(contents: &str) -> Result<Vec<String>, String> {
 
 /// The template a folder was placed from (SPEC u293 Contract Surface,
 /// `TemplateOrigin`): `repo` its `OWNER/NAME` lower-cased, `version` the
-/// version number placed, `sha` that version's full commit hash, and
-/// `checks` the commands the template's identity file declared there,
-/// in its order.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// version number placed, and `sha` that version's full commit hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateOrigin {
     pub repo: String,
     pub version: u32,
     pub sha: String,
-    #[serde(default)]
-    pub checks: Vec<String>,
 }
 
 /// Whether `scalar`, written plain in `template`'s one placeholder,
@@ -243,77 +239,18 @@ fn mapping_scalar(scalar: &str) -> String {
     }
 }
 
-/// A sequence item written plain where it reads back verbatim, and
-/// double-quoted otherwise.
-fn item_scalar(scalar: &str) -> String {
-    if reads_back_plain("- {}", scalar, |v| v.get(0).cloned()) {
-        scalar.to_string()
-    } else {
-        double_quoted(scalar)
-    }
-}
-
 /// The folder identity file a placement writes (SPEC u293 Contract
 /// Surface, `folder_identity_text`): `holder`, `path`, and the `template`
-/// mapping recording `origin`, its `checks` only where it holds any — and
-/// no top-level `checks`, so no command it brings runs anywhere.
+/// mapping recording `origin`, and no `checks` anywhere
+/// (copies-and-places-record-no-checks).
 pub fn folder_identity_text(holder: &str, path: &str, origin: &TemplateOrigin) -> String {
-    let mut text = format!(
+    format!(
         "holder: {holder}\npath: {}\ntemplate:\n  repo: {}\n  version: {}\n  sha: {}\n",
         mapping_scalar(path),
         origin.repo,
         origin.version,
         mapping_scalar(&origin.sha),
-    );
-    if !origin.checks.is_empty() {
-        text.push_str("  checks:\n");
-        for command in &origin.checks {
-            text.push_str(&format!("  - {}\n", item_scalar(command)));
-        }
-    }
-    text
-}
-
-/// The `template` mapping a folder form's text carries (SPEC u293
-/// Contract Surface, `template_origin`): none where the text carries no
-/// such key, and the parse reason where the text or the mapping reads
-/// otherwise.
-pub fn template_origin(contents: &str) -> Result<Option<TemplateOrigin>, String> {
-    let value: serde_yaml::Value = serde_yaml::from_str(contents).map_err(|e| e.to_string())?;
-    let Some(template) = value.get("template") else {
-        return Ok(None);
-    };
-    serde_yaml::from_value(template.clone())
-        .map(Some)
-        .map_err(|e| format!("template: {e}"))
-}
-
-/// The folder form's text with `commands` appended, in order, to its
-/// top-level `checks` (SPEC u293 Contract Surface, `enable_checks_text`,
-/// `D-112`): that key added last where none stands, every other key kept
-/// at its value in the order it stood, and the text serialised again, so
-/// its comments, blank lines and quoting choices are not carried.
-pub fn enable_checks_text(contents: &str, commands: &[String]) -> Result<String, String> {
-    let value: serde_yaml::Value = serde_yaml::from_str(contents).map_err(|e| e.to_string())?;
-    let serde_yaml::Value::Mapping(mut mapping) = value else {
-        return Err("the file holds no mapping".to_string());
-    };
-    let key = serde_yaml::Value::from("checks");
-    let mut checks = match mapping.get(&key) {
-        None => Vec::new(),
-        Some(serde_yaml::Value::Sequence(items)) if items.iter().all(|i| i.is_string()) => {
-            items.clone()
-        }
-        Some(_) => return Err("checks must be a list of commands".to_string()),
-    };
-    checks.extend(commands.iter().map(|c| serde_yaml::Value::from(c.as_str())));
-    match mapping.get_mut(&key) {
-        Some(standing) => *standing = serde_yaml::Value::Sequence(checks),
-        None => {
-            mapping.insert(key, serde_yaml::Value::Sequence(checks));
-        }
-    }
-    serde_yaml::to_string(&mapping).map_err(|e| e.to_string())
+    )
 }
 
 pub(crate) fn find_syns_yaml(path: &Path) -> Option<PathBuf> {
@@ -1294,25 +1231,36 @@ mod tests {
         ));
     }
 
-    fn origin(sha: &str, checks: &[&str]) -> TemplateOrigin {
+    fn origin(sha: &str) -> TemplateOrigin {
         TemplateOrigin {
             repo: "bartsoj/syns-whiteboard-template".into(),
             version: 14,
             sha: sha.into(),
-            checks: checks.iter().map(|c| c.to_string()).collect(),
         }
+    }
+
+    /// The `template` mapping `text` carries, as `(repo, version, sha)`.
+    fn template_of(text: &str) -> (String, u64, String) {
+        let value: serde_yaml::Value = serde_yaml::from_str(text).expect("yaml");
+        let template = value.get("template").expect("a template mapping");
+        (
+            template["repo"].as_str().expect("repo").to_string(),
+            template["version"].as_u64().expect("version"),
+            template["sha"].as_str().expect("sha").to_string(),
+        )
     }
 
     // SPEC u293 Tests, the row of this name.
     #[test]
     fn folder_identity_text_reads_back_through_the_folder_form() {
-        let origin = origin(
-            &"1234567890".repeat(4),
-            &["test: x", "exit 1", "set -e\ntest -f x"],
-        );
+        let origin = origin(&"1234567890".repeat(4));
         for path in ["a/b", "2024", "q3 #2"] {
             let text = folder_identity_text("alice/work", path, &origin);
-            assert_eq!(template_origin(&text), Ok(Some(origin.clone())), "{text}");
+            assert_eq!(
+                template_of(&text),
+                (origin.repo.clone(), 14, origin.sha.clone()),
+                "{text}"
+            );
             assert_eq!(declared_checks(&text), Ok(Vec::new()), "{text}");
             assert_eq!(
                 identity_form_text(&text).unwrap(),
@@ -1325,70 +1273,66 @@ mod tests {
         }
     }
 
-    // SPEC u293 Tests, `place_records_the_checks_not_turned_on_and_prints_them`:
-    // the exact text, and a template declaring no checks recording none.
+    // copies-and-places-record-no-checks: the exact text, no `checks`
+    // anywhere in it.
     #[test]
     fn folder_identity_text_writes_the_pinned_text() {
         let sha = "f".repeat(40);
+        let text = folder_identity_text("alice/work", "clients/vela/q3-board", &origin(&sha));
         assert_eq!(
-            folder_identity_text(
-                "alice/work",
-                "clients/vela/q3-board",
-                &origin(&sha, &["test ! -d clients"])
-            ),
+            text,
             format!(
-                "holder: alice/work\npath: clients/vela/q3-board\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: {sha}\n  checks:\n  - test ! -d clients\n"
+                "holder: alice/work\npath: clients/vela/q3-board\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: {sha}\n"
             )
         );
-        let bare = folder_identity_text("alice/work", "q3", &origin(&sha, &[]));
-        assert!(!bare.contains("checks"), "{bare}");
-        assert_eq!(
-            template_origin(&bare).unwrap().unwrap().checks,
-            Vec::<String>::new()
-        );
+        assert!(!text.contains("checks"), "{text}");
     }
 
     #[test]
     fn a_double_quoted_scalar_escapes_what_yaml_reads_otherwise() {
         let odd = "a\\b\"c\rd\u{85}e\u{2028}f\u{2029}g\u{1}h\u{7f}i\u{feff}\u{fffe}";
-        let text = folder_identity_text("alice/work", "q3", &origin(&"a".repeat(40), &[odd, ""]));
+        let text = folder_identity_text("alice/work", odd, &origin(""));
         assert_eq!(
-            template_origin(&text).unwrap().unwrap().checks,
-            vec![odd.to_string(), String::new()],
+            identity_form_text(&text).unwrap(),
+            IdentityForm::Folder {
+                holder: "alice/work".into(),
+                path: odd.into()
+            },
             "{text}"
         );
+        assert_eq!(template_of(&text).2, "", "{text}");
         assert!(
             text.contains("\\x01") && text.contains("\\x7F") && text.contains("\\uFFFE"),
             "{text}"
         );
     }
 
+    // copies-and-places-record-no-checks: a `checks` list inside the
+    // `template` mapping, as an earlier placement wrote it, is an unknown
+    // key: the file reads as the folder form it is, and declares no check.
     #[test]
-    fn template_origin_answers_none_without_the_mapping_and_the_reason_otherwise() {
-        assert_eq!(template_origin("holder: alice/work\npath: q3\n"), Ok(None));
-        assert!(template_origin("holder: alice/work\npath: q3\ntemplate: x\n").is_err());
-        assert!(template_origin("checks: [").is_err());
-    }
-
-    // SPEC u293 Tests, `enable_checks_keeps_every_key_a_hand_edit_wrote`.
-    #[test]
-    fn enable_checks_text_appends_to_the_top_level_list_keeping_every_key() {
-        let hand = "# kept by hand\nnote: kept\nholder: alice/work\npath: clients/vela/q3-board\nchecks: [exit 0]\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - test ! -d clients\n";
+    fn a_template_checks_key_is_an_unknown_key() {
+        let recorded = "holder: alice/work\npath: q3\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - exit 1\n";
         assert_eq!(
-            enable_checks_text(hand, &["test ! -d clients".to_string()]).unwrap(),
-            "note: kept\nholder: alice/work\npath: clients/vela/q3-board\nchecks:\n- exit 0\n- test ! -d clients\ntemplate:\n  repo: bartsoj/syns-whiteboard-template\n  version: 14\n  sha: t14\n  checks:\n  - test ! -d clients\n"
+            identity_form_text(recorded).unwrap(),
+            IdentityForm::Folder {
+                holder: "alice/work".into(),
+                path: "q3".into()
+            }
         );
-        let placed = folder_identity_text(
-            "alice/work",
-            "clients/vela/q3-board",
-            &origin(&"f".repeat(40), &["test ! -d clients"]),
-        );
+        assert_eq!(declared_checks(recorded), Ok(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".syns.yaml"), recorded).unwrap();
+        assert!(read_required_checks(dir.path()).unwrap().is_empty());
         assert_eq!(
-            enable_checks_text(&placed, &["test ! -d clients".to_string()]).unwrap(),
-            format!("{placed}checks:\n- test ! -d clients\n")
+            read_identity_form(&dir.path().join(".syns.yaml")).unwrap(),
+            IdentityForm::Folder {
+                holder: "alice/work".into(),
+                path: "q3".into()
+            }
         );
-        assert!(enable_checks_text("holder: a/b\npath: q\nchecks: [1]\n", &[]).is_err());
-        assert!(enable_checks_text("- a\n", &[]).is_err());
+        let own = format!("{recorded}checks:\n- make lint\n");
+        assert_eq!(declared_checks(&own), Ok(vec!["make lint".to_string()]));
     }
 
     #[test]

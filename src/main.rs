@@ -493,7 +493,7 @@ enum Commands {
         #[arg(long, short = 'n')]
         name: Option<String>,
     },
-    /// Place a template into a new folder of this repository, its checks recorded and not turned on
+    /// Place a template into a new folder of this repository
     Place {
         /// The template repository, as OWNER/NAME
         #[arg(value_name = "OWNER/NAME", value_parser = read::parse_repo_id)]
@@ -504,12 +504,6 @@ enum Commands {
         /// Place the template at a specific version (number or SHA)
         #[arg(long)]
         version: Option<String>,
-    },
-    /// Turn on, for everyone working in the holder, the checks a placed folder recorded
-    EnableChecks {
-        /// The placed folder, counted as syns place counts its own; the folder the run stands in where absent
-        #[arg(value_name = "PATH")]
-        path: Option<String>,
     },
     /// Share a folder of this repository under an identity of its own, or show which it stands under
     Share {
@@ -1001,9 +995,6 @@ async fn run(
             path,
             version,
         } => commands::place::cmd_place(config, output, template, path, version).await?,
-        Commands::EnableChecks { path } => {
-            commands::enable_checks::cmd_enable_checks(config, output, path).await?
-        }
         Commands::Share {
             path,
             name,

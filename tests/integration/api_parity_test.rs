@@ -706,10 +706,11 @@ fn repo_create_refuses_the_nouns_update_options() {
 /// The invocation spellings the argument tree is to register: the set
 /// `CLI_IA.md` § Command Inventory carries, with the ten this unit adds
 /// standing beside them. `teams role` stands in it, `repos` and
-/// `repo list` both stand, and nothing else does. SPEC u293: `place` and
-/// `enable-checks` stand beside `fork`, `unregistered` in `CLI_IA.md`
-/// until that inventory carries them; SPEC u300: `share` and `unshare`
-/// stand beside them, `unregistered` in `CLI_IA.md` alike.
+/// `repo list` both stand, and nothing else does. SPEC u293: `place`
+/// stands beside `fork`, `unregistered` in `CLI_IA.md` until that
+/// inventory carries it, and `enable-checks` no longer stands
+/// (copies-and-places-record-no-checks); SPEC u300: `share` and `unshare`
+/// stand beside it, `unregistered` in `CLI_IA.md` alike.
 /// `checkouts` stands beside `repos` (cli-checkouts-on-this-machine).
 /// `guide` stands first, the help listing's first command row
 /// (syns-guide-for-agents). `watch` stands after `diff` (syns-watch).
@@ -746,7 +747,6 @@ const REGISTERED: &[(&str, &[&str])] = &[
             "explore",
             "fork",
             "place",
-            "enable-checks",
             "share",
             "unshare",
             "forks",

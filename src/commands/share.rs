@@ -953,7 +953,7 @@ fn public_name_warning(marked: &RepoResponse, target: &ShareTarget) -> String {
 
 /// `path` as one POSIX shell word: as given where it holds only ASCII
 /// letters, digits, `.`, `_`, `-` and `/`, and otherwise single-quoted
-/// with each `'` written `'\''`, as `enable_command` writes its own.
+/// with each `'` written `'\''`.
 fn shell_word(path: &str) -> String {
     let plain = !path.is_empty()
         && path

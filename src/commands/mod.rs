@@ -7,7 +7,6 @@ pub mod delete;
 pub mod diff;
 pub mod diff_since;
 pub mod edit;
-pub mod enable_checks;
 pub mod explore;
 pub mod fork;
 pub mod forks;
