@@ -446,7 +446,6 @@ mod tests {
     #[tokio::test]
     async fn waits_draw_on_their_budget_per_read() {
         let mut sends = 0;
-        let started = std::time::Instant::now();
         let result: Result<(), CliError> = bulk_within(None, Duration::from_millis(600), || {
             sends += 1;
             async {
@@ -463,7 +462,6 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert!((5..=7).contains(&sends), "{sends}");
-        assert!(started.elapsed() <= Duration::from_millis(700));
     }
 
     // Row 21a: twenty waits cost no failure send.

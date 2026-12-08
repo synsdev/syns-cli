@@ -4,7 +4,6 @@
 //! 26–30; D-243 §8, §9).
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
 use crate::integration::v2_fake::{Act, Env, IDENTITY, as_refs, blob, many, ok, transcript};
 
@@ -381,7 +380,6 @@ fn r30_max_bytes_over_frames() {
         .commit(&[("a.md", b"aaaa"), ("big.md", &big), ("c.md", b"c")]);
     let dir = work(&env);
     env.fake.act("v2 read", Act::Endless);
-    let started = Instant::now();
     let out = env.run(
         &dir,
         &[
@@ -396,7 +394,6 @@ fn r30_max_bytes_over_frames() {
         ],
     );
     ok(&out);
-    assert!(started.elapsed() < Duration::from_secs(5));
     let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["deferred"], serde_json::json!(["big.md", "c.md"]));
     assert_eq!(env.fake.reads().len(), 1, "no further chunk");

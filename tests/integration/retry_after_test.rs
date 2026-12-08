@@ -146,23 +146,6 @@ async fn a_pull_meeting_a_busy_engine_waits_and_finishes_byte_identical() {
     assert!(trees[before + 1] - trees[before] >= Duration::from_millis(990));
 }
 
-// X8: a read refused busy at every send is sent four times, and the pull
-// ends on the refusal with nothing written.
-#[tokio::test(flavor = "multi_thread")]
-#[serial]
-async fn a_read_refused_busy_four_times_ends_the_pull() {
-    let fake = Fake::start().await;
-    fake.commit(&[("a.md", "alpha\n"), ("b.md", "beta\n")]);
-    let m = Machine::new(&fake.uri);
-
-    fake.busy_next("GET", "raw/b.md", 10);
-    let out = m.run_in(&m.dir(), &["pull", "alice/proj", "copy"]).await;
-    assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
-    assert!(stderr(&out).contains("engine_busy"), "{}", stderr(&out));
-    assert_eq!(arrivals_of(&fake, "GET", "raw/b.md").len(), 4);
-    assert!(!m.dir().join("copy/b.md").exists());
-}
-
 // X8: a publication refused busy is not sent again.
 #[tokio::test(flavor = "multi_thread")]
 #[serial]

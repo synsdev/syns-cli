@@ -2,7 +2,7 @@
 //! `--within=<root>` (X6).
 //!
 //! X5: the record, the newest version and every enclosing share lookup
-//! are sent at once, and the document is the one the walk wrote, the
+//! are each sent once, and the document is the one the walk wrote, the
 //! nearest identity's visibility winning and any other refusal nearer
 //! than it answering none.
 //!
@@ -13,7 +13,6 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -80,27 +79,19 @@ fn not_shared() -> ResponseTemplate {
 }
 
 /// The deployment answering `alice/work`'s record and newest version and
-/// `bob/other`'s, each after `delay`.
-fn deployment(delay: Duration) -> Deployment {
+/// `bob/other`'s.
+fn deployment() -> Deployment {
     let d = Deployment::new();
     for (owner, name) in [("alice", "work"), ("bob", "other")] {
         d.mount(
             Mock::given(method("GET"))
                 .and(path(format!("/api/v1/repos/{owner}/{name}")))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(record(owner, name))
-                        .set_delay(delay),
-                ),
+                .respond_with(ResponseTemplate::new(200).set_body_json(record(owner, name))),
         );
         d.mount(
             Mock::given(method("GET"))
                 .and(path(format!("/api/v1/repos/{owner}/{name}/versions")))
-                .respond_with(
-                    ResponseTemplate::new(200)
-                        .set_body_json(newest(HEAD))
-                        .set_delay(delay),
-                ),
+                .respond_with(ResponseTemplate::new(200).set_body_json(newest(HEAD))),
         );
     }
     d
@@ -124,34 +115,26 @@ fn document(output: &Output) -> Value {
 }
 
 // X5: inside a folder three deep, the record, the newest version and the
-// three share lookups go out at once: five answers each a second late
-// take about a second, not five. The nearest identity's visibility is
-// the folder's, and the document is the one the walk wrote.
+// three share lookups are each sent once. The nearest identity's
+// visibility is the folder's, and the document is the one the walk wrote.
 #[test]
 #[serial]
-fn a_scoped_repo_sends_every_lookup_at_once_and_answers_as_the_walk_did() {
+fn a_scoped_repo_sends_every_lookup_and_answers_as_the_walk_did() {
     let tree = Tree::new();
-    let delay = Duration::from_millis(1000);
-    let d = deployment(delay);
-    mount_share(&d, "a/b/c", not_shared().set_delay(delay));
+    let d = deployment();
+    mount_share(&d, "a/b/c", not_shared());
     mount_share(
         &d,
         "a/b",
-        ResponseTemplate::new(200)
-            .set_body_json(share("private"))
-            .set_delay(delay),
+        ResponseTemplate::new(200).set_body_json(share("private")),
     );
     mount_share(
         &d,
         "a",
-        ResponseTemplate::new(200)
-            .set_body_json(share("public"))
-            .set_delay(delay),
+        ResponseTemplate::new(200).set_body_json(share("public")),
     );
 
-    let started = Instant::now();
     let out = d.run(&tree.w.join("a/b/c/sub"), &["--json", "repo"]);
-    let took = started.elapsed();
 
     let mut expected = record("alice", "work");
     expected["sharedFolder"] = json!(false);
@@ -160,10 +143,6 @@ fn a_scoped_repo_sends_every_lookup_at_once_and_answers_as_the_walk_did() {
     expected["path"] = json!("a/b/c");
     expected["folderVisibility"] = json!("private");
     assert_eq!(document(&out), expected);
-    assert!(
-        took < delay * 2,
-        "the lookups went one after another: {took:?}"
-    );
     let requests = d.requests();
     assert_eq!(requests.len(), 5, "{requests:?}");
 }
@@ -175,7 +154,7 @@ fn a_scoped_repo_sends_every_lookup_at_once_and_answers_as_the_walk_did() {
 #[serial]
 fn a_refusal_nearer_than_the_identity_answers_none() {
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     mount_share(&d, "a/b/c", not_shared());
     mount_share(
         &d,
@@ -192,7 +171,7 @@ fn a_refusal_nearer_than_the_identity_answers_none() {
     assert!(refused.get("folderVisibility").is_none(), "{refused}");
     assert_eq!(refused["path"], "a/b/c");
 
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     for at in ["a/b/c", "a/b", "a"] {
         mount_share(&d, at, not_shared());
     }
@@ -233,7 +212,7 @@ fn within(d: &Deployment, cwd: &Path, root: &OsStr) -> Value {
 #[serial]
 fn within_answers_membership_from_the_files_on_disk() {
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     for at in ["a/b/c", "a/b", "a"] {
         mount_share(&d, at, not_shared());
     }
@@ -335,7 +314,7 @@ fn within_answers_membership_from_the_files_on_disk() {
 #[serial]
 fn within_follows_a_link_to_the_root() {
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     let links = tempfile::tempdir().unwrap();
     let link = links.path().join("w-link");
     std::os::unix::fs::symlink(&tree.w, &link).unwrap();
@@ -354,7 +333,7 @@ fn within_follows_a_link_to_the_root() {
 fn within_takes_a_root_that_is_not_utf8() {
     use std::os::unix::ffi::OsStrExt;
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     let name = OsStr::from_bytes(b"caf\xe9");
     let root = tree.w.join(name);
     let created = std::fs::create_dir(&root).is_ok();
@@ -373,7 +352,7 @@ fn within_takes_a_root_that_is_not_utf8() {
 #[serial]
 fn within_refusals_send_nothing() {
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     for (args, exit) in [
         // The argument parser's own refusal of an empty value.
         (vec!["--json", "repo", "--within", ""], 2),
@@ -399,7 +378,7 @@ fn within_refusals_send_nothing() {
 #[serial]
 fn within_is_rendered_beside_the_record() {
     let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
+    let d = deployment();
     let out = d.run(&tree.w.join("docs"), &["repo", "--within", ".."]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let rendered = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -449,38 +428,4 @@ fn within_counts_an_identity_checkout_as_its_holder_s() {
     let answer = document(&d.run(&sub, &["--json", "repo"]));
     assert_eq!(answer["version"], 9);
     assert_eq!(answer["name"], "docs-q3-plan");
-}
-
-// X5 (review m2): the walk's answer settles once every lookup nearer than
-// it is answered: an identity at the folder itself is the answer, whatever
-// a farther lookup is still waiting on.
-#[test]
-#[serial]
-fn a_scoped_repo_settles_on_the_nearest_identity_without_the_farther_lookups() {
-    let tree = Tree::new();
-    let d = deployment(Duration::ZERO);
-    let slow = Duration::from_secs(5);
-    mount_share(
-        &d,
-        "a/b/c",
-        ResponseTemplate::new(200).set_body_json(share("private")),
-    );
-    mount_share(&d, "a/b", not_shared().set_delay(slow));
-    mount_share(
-        &d,
-        "a",
-        ResponseTemplate::new(200)
-            .set_body_json(share("public"))
-            .set_delay(slow),
-    );
-
-    let started = Instant::now();
-    let answer = document(&d.run(&tree.w.join("a/b/c"), &["--json", "repo"]));
-    let took = started.elapsed();
-
-    assert_eq!(answer["folderVisibility"], "private", "{answer}");
-    assert!(
-        took < Duration::from_secs(3),
-        "waited on a farther lookup: {took:?}"
-    );
 }

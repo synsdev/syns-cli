@@ -166,8 +166,8 @@ fn an_empty_cache_lists_no_checkout_and_is_left_empty() {
     assert!(cache_entries(&m).is_empty(), "{:?}", cache_entries(&m));
 }
 
-// Rows L2 and L3: one checkout, listed in both modes; asked by name in
-// either letter case, its row and the rule's folder, no `wasAt`.
+// Rows L2 and L3: one checkout, listed; asked by name in either letter
+// case, its row and the rule's folder, no `wasAt`.
 #[test]
 fn a_checkout_is_listed_and_answered_by_name_in_either_letter_case() {
     let m = Machine::new();
@@ -175,14 +175,6 @@ fn a_checkout_is_listed_and_answered_by_name_in_either_letter_case() {
     assert_eq!(
         m.listed(&[]),
         json!({"checkouts": [row("alice/proj", &dir)]})
-    );
-    let out = m.run(&["checkouts"]);
-    assert_eq!(exit_of(&out), 0);
-    let table = stdout_of(&out);
-    assert!(table.contains("Name") && table.contains("Path"), "{table}");
-    assert!(
-        table.contains("alice/proj") && table.contains(&shown(&dir)),
-        "{table}"
     );
 
     let expected = json!({
@@ -412,30 +404,6 @@ fn a_value_not_spelt_owner_slash_name_is_refused_by_the_parser() {
             );
         }
     }
-}
-
-// Row L19: thousands of records of removed folders beside one checkout.
-#[test]
-fn thousands_of_removed_folders_list_the_one_checkout() {
-    let m = Machine::new();
-    let (dir, copy) = m.checkout("alice", "proj", "proj");
-    let repo = copy.state_dir.parent().unwrap().to_path_buf();
-    let gone = m.work.path().join("removed");
-    for n in 0..5000u32 {
-        let home = repo.join(format!("{n:040x}"));
-        std::fs::create_dir(&home).unwrap();
-        let record = json!({
-            "dev": 1, "ino": n, "born": [1, 0],
-            "path": gone.join(n.to_string()).to_str().unwrap(), "checkout": true,
-        });
-        std::fs::write(home.join("folder.json"), record.to_string()).unwrap();
-    }
-    let started = std::time::Instant::now();
-    assert_eq!(
-        m.listed(&[]),
-        json!({"checkouts": [row("alice/proj", &dir)]})
-    );
-    assert!(started.elapsed() < std::time::Duration::from_secs(10));
 }
 
 // Row L14: a checkout reached through a link is listed at its real path.

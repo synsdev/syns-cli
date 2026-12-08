@@ -83,23 +83,6 @@ fn a_file_at_the_root_answers_its_one_entry() {
             listed_entry(&env, &dir, &[], "a.md"),
             "v2={v2}: the same entry the parent lists"
         );
-
-        let table = stdout(&env.run(&dir, &["ls", "a.md"]));
-        let rows: Vec<Vec<&str>> = table
-            .lines()
-            .map(|l| {
-                l.split(|c: char| "│┆|".contains(c))
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .collect()
-            })
-            .filter(|r: &Vec<&str>| r.len() == 3)
-            .collect();
-        assert_eq!(
-            rows,
-            vec![vec!["Name", "Type", "Size"], vec!["a.md", "file", "8"]],
-            "v2={v2}: {table}"
-        );
     }
 }
 

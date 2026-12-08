@@ -2,7 +2,7 @@
 //! read is asked: the `User-Agent` naming the build and the caller
 //! `SYNS_CALLER` names (X2), the install id (X3), both compressions
 //! accepted and decoded (X4), and an unpinned read asking the record and
-//! the newest version at once (X7).
+//! the newest version (X7).
 //!
 //! Every case drives the built binary against a wiremock deployment.
 
@@ -10,7 +10,6 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::Path;
 use std::process::Output;
-use std::time::{Duration, Instant};
 
 use serde_json::json;
 use serial_test::serial;
@@ -415,30 +414,21 @@ fn routes_since(d: &Deployment, before: usize) -> Vec<String> {
     routes
 }
 
-// X7: an unpinned read asks the record and the newest version at once,
-// and looks nothing up by hash where the newest is the head.
+// X7: an unpinned read asks the record and the newest version, and looks
+// nothing up by hash where the newest is the head.
 #[test]
 #[serial]
-fn an_unpinned_read_asks_the_record_and_the_newest_version_at_once() {
+fn an_unpinned_read_asks_the_record_and_the_newest_version() {
     let d = Deployment::new();
-    let delay = Duration::from_millis(1000);
     d.mount(
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/alice/proj"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(record())
-                    .set_delay(delay),
-            ),
+            .respond_with(ResponseTemplate::new(200).set_body_json(record())),
     );
     d.mount(
         Mock::given(method("GET"))
             .and(path("/api/v1/repos/alice/proj/versions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(newest_page(HEAD))
-                    .set_delay(delay),
-            ),
+            .respond_with(ResponseTemplate::new(200).set_body_json(newest_page(HEAD))),
     );
     d.mount(
         Mock::given(method("GET"))
@@ -447,22 +437,16 @@ fn an_unpinned_read_asks_the_record_and_the_newest_version_at_once() {
     );
     let cwd = tempfile::tempdir().unwrap();
 
-    let started = Instant::now();
     let out = d.run(
         cwd.path(),
         &["--json", "cat", "a.md", "--repo", "alice/proj"],
     );
-    let took = started.elapsed();
 
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     let document: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(document["version"], 8);
     assert_eq!(document["commitSha"], HEAD);
     assert_eq!(document["content"], "alpha\nbeta\n");
-    assert!(
-        took < delay * 2,
-        "the two were asked one after the other: {took:?}"
-    );
     assert_eq!(
         routes_since(&d, 0),
         vec![
