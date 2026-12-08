@@ -2,8 +2,16 @@ name: dist-check
 
 on:
   pull_request:
+    paths:
+      - dist-workspace.toml
+      - Cargo.toml
+      - .github/workflows/**
   push:
     branches: [main]
+    paths:
+      - dist-workspace.toml
+      - Cargo.toml
+      - .github/workflows/**
 
 concurrency:
   group: dist-check-${{ github.ref }}

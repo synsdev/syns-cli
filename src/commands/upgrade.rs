@@ -28,8 +28,8 @@
 //! - `_INTERNAL_GH_DOWNLOAD_BASE` — overrides the base of `sha256.sum`
 //!   downloads.
 //!
-//! These are honoured in production so the install-detect-smoke CI matrix can
-//! point at a fixture HTTP server (PD-3). To keep the v1 trust root intact
+//! These are honoured in the shipped binary so the integration tests can
+//! point it at a stand-in HTTP server (PD-3). To keep the v1 trust root intact
 //! (HTTPS transport + SHA-256 integrity check), `run_with` enforces:
 //!
 //! 1. Empty-string overrides are refused (an empty value would silently slip
@@ -372,9 +372,9 @@ pub async fn run_with(
     executable: &dyn CurrentExecutable,
     stderr: &mut dyn Write,
 ) -> Result<(), UpgradeError> {
-    // Env-var-honored base URLs (PD-3). The install-detect-smoke CI job
-    // overrides these to point at a local fixture HTTP server. Production
-    // uses the hardcoded synsdev/syns-cli URLs.
+    // Env-var-honored base URLs (PD-3). The integration tests override these
+    // to point the binary at a stand-in HTTP server. Production uses the
+    // hardcoded synsdev/syns-cli URLs.
     //
     // CR H-3: validate scheme + refuse empty + warn-on-active so the v1 trust
     // root (HTTPS transport) holds even when the env-var surface is honored.
