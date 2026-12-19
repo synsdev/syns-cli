@@ -163,28 +163,23 @@ fn act<R: HookRunner>(
         env,
     });
     if child.code == 0 {
-        HookExit {
+        return HookExit {
             code: 0,
             stdout: String::new(),
             stderr: String::new(),
-        }
-    } else if stop_hook_active {
-        let mut stderr = child.stderr;
-        if !child.stdout.is_empty() {
-            stderr.push_str(&child.stdout);
-        }
+        };
+    }
+
+    // Grok relays only stderr on exit 2. The CLI prints resolution steps on stdout.
+    let mut stderr = child.stderr;
+    stderr.push_str(&child.stdout);
+    if stop_hook_active {
         stderr.push_str("syns sync still fails; files are kept.\n");
-        HookExit {
-            code: 0,
-            stdout: String::new(),
-            stderr,
-        }
-    } else {
-        HookExit {
-            code: 2,
-            stdout: child.stdout,
-            stderr: child.stderr,
-        }
+    }
+    HookExit {
+        code: if stop_hook_active { 0 } else { 2 },
+        stdout: String::new(),
+        stderr,
     }
 }
 
@@ -429,8 +424,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let failing = HookExit {
             code: 4,
-            stdout: "out".to_string(),
-            stderr: "recover this\n".to_string(),
+            stdout: "syns resolution show\n".to_string(),
+            stderr: "resolution required\n".to_string(),
         };
         let input = serde_json::json!({
             "hookEventName": "Stop",
@@ -439,14 +434,16 @@ mod tests {
             "stopHookActive": false
         })
         .to_string();
-        let mut runner = FakeRunner {
-            exits: vec![failing.clone()],
-            invocations: vec![],
-        };
-        let out = run_grok_build(&input, &env(), &mut runner);
-        assert_eq!(out.code, 2);
-        assert_eq!(out.stdout, "out");
-        assert_eq!(out.stderr, "recover this\n");
+        for event in [envelope("UserPromptSubmit", dir.path()), input.clone()] {
+            let mut runner = FakeRunner {
+                exits: vec![failing.clone()],
+                invocations: vec![],
+            };
+            let out = run_grok_build(&event, &env(), &mut runner);
+            assert_eq!(out.code, 2);
+            assert_eq!(out.stderr, "resolution required\nsyns resolution show\n");
+            assert!(out.stdout.is_empty());
+        }
 
         let active = input.replace("false", "true");
         let mut runner = FakeRunner {
@@ -455,8 +452,11 @@ mod tests {
         };
         let out = run_grok_build(&active, &env(), &mut runner);
         assert_eq!(out.code, 0);
-        assert!(out.stderr.contains("recover this"));
-        assert!(out.stderr.contains("syns sync still fails; files are kept"));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.stderr,
+            "resolution required\nsyns resolution show\nsyns sync still fails; files are kept.\n"
+        );
     }
 
     #[test]

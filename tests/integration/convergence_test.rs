@@ -8259,6 +8259,40 @@ async fn a_readers_sync_takes_the_head_and_keeps_local_work() {
     }
 }
 
+/// Grok relays only stderr to the agent when Stop blocks the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grok_build_stop_reports_the_conflict_and_next_move_on_stderr() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("conflict.md", "base\n")]).await;
+    write_files(&r.dir, &[("conflict.md", "local\n")]);
+    r.fake.commit_changes(&[("conflict.md", Some("peer\n"))]);
+
+    let input = json!({
+        "hookEventName": "stop",
+        "workspaceRoot": r.dir,
+        "reason": "end_turn",
+        "stopHookActive": false
+    });
+    let output = grok_hook_at(&r.fake, &r.dir, input.to_string()).await;
+    assert_eq!(exit_of(&output), Some(2), "{}", told(&output));
+    let feedback = String::from_utf8_lossy(&output.stderr);
+    for detail in [
+        "recovery id",
+        "conflict.md",
+        "syns resolution show",
+        "syns resolution continue",
+    ] {
+        assert!(
+            feedback.contains(detail),
+            "missing {detail}: {}",
+            told(&output)
+        );
+    }
+    assert!(output.stdout.is_empty(), "{}", told(&output));
+    assert!(r.fake.push_bodies().is_empty());
+}
+
 /// The Grok Build Stop hook uses the same reader-sync result, but as an
 /// agent turn guard it fails the first time it finds local work still kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
