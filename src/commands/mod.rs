@@ -1,3 +1,4 @@
+pub mod agent_hook;
 pub mod cat;
 pub mod checkouts;
 pub mod collaborators;

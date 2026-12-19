@@ -134,6 +134,11 @@ enum Commands {
     ///
     /// Print how Syns works, and how to build pages for syns.dev, as the server serves it
     Guide,
+    #[command(hide = true)]
+    AgentHook {
+        #[arg(value_name = "HOST")]
+        host: String,
+    },
     /// Push files to a repository
     Push(PushArgs),
     /// Pull files from a repository
@@ -723,6 +728,14 @@ async fn run(
 ) -> Result<(), errors::CliError> {
     match command {
         Commands::Guide => commands::guide::cmd_guide(config, output).await?,
+        Commands::AgentHook { host } if host == "grok-build" => {
+            commands::agent_hook::cmd_grok_build()
+        }
+        Commands::AgentHook { host } => {
+            return Err(errors::CliError::Config {
+                message: format!("unknown agent hook host: {host}"),
+            });
+        }
         Commands::Push(args) => commands::push::cmd_push(config, output, &args).await?,
         Commands::Pull {
             repo,

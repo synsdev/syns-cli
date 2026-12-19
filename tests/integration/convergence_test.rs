@@ -8127,6 +8127,25 @@ async fn syns_at(fake: &Fake, dir: &Path, signed_in: bool, args: &[&str]) -> std
     .unwrap()
 }
 
+/// The hidden Grok Build hook adapter run in `dir` against `fake` with the
+/// test credential. Its own child `syns` process is the production path.
+async fn grok_hook_at(fake: &Fake, dir: &Path, input: String) -> std::process::Output {
+    let uri = fake.uri.clone();
+    let cwd = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut command = assert_cmd::Command::cargo_bin("syns").unwrap();
+        command
+            .env("SYNS_URL", uri)
+            .current_dir(cwd)
+            .args(["agent-hook", "grok-build"])
+            .write_stdin(input.into_bytes())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 /// Every `warning:` line a run wrote on the diagnostic stream.
 fn warnings(output: &std::process::Output) -> Vec<String> {
     String::from_utf8_lossy(&output.stderr)
@@ -8238,6 +8257,41 @@ async fn a_readers_sync_takes_the_head_and_keeps_local_work() {
             told(&status)
         );
     }
+}
+
+/// The Grok Build Stop hook uses the same reader-sync result, but as an
+/// agent turn guard it fails the first time it finds local work still kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn grok_build_stop_fails_when_reader_sync_keeps_local_work() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    r.fake.admit_as(Some(json!("read")));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+
+    let input = json!({
+        "hookEventName": "stop",
+        "hook_event_name": "Stop",
+        "workspaceRoot": r.dir,
+        "reason": "end_turn",
+        "stopHookActive": false,
+        "sessionId": "real-session"
+    })
+    .to_string();
+    let output = grok_hook_at(&r.fake, &r.dir, input).await;
+    assert_eq!(exit_of(&output), Some(2), "{}", told(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).is_empty(),
+        "{}",
+        told(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(READER_WARNING),
+        "{}",
+        told(&output)
+    );
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert!(r.fake.push_bodies().is_empty(), "{}", told(&output));
 }
 
 /// R6: a reader whose edited path the head also changes keeps its bytes

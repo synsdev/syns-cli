@@ -32,6 +32,10 @@ use crate::repo::identity::return_to_holder;
 use crate::repo::root::push_scope;
 use crate::repo::syns_yaml::write_syns_yaml_where_none_stands;
 
+/// Hidden: a Syns-owned agent hook asks `syns sync` to surface kept
+/// local work as a Stop failure without changing public sync semantics.
+pub(crate) const AGENT_HOOK_FAIL_ON_KEPT_WORK: &str = "_SYNS_AGENT_HOOK_FAIL_ON_KEPT_WORK";
+
 /// The exit a resolution required renders with (Q-02).
 pub const EXIT_RESOLUTION_REQUIRED: i32 = 4;
 /// The exit an attention required renders with (Q-02).
@@ -590,6 +594,41 @@ fn warn_kept_work(ran: &Result<SyncOutcome, CliError>, right: &PublishRight, sig
     }
 }
 
+fn hook_kept_work_refusal(repo_id: &str, kept: &KeptWork, signed_in: bool) -> Option<CliError> {
+    let line = kept_work_line(kept, signed_in)?;
+    Some(CliError::SyncRefusal {
+        document: json!({
+            "outcome": "kept_work",
+            "repo": repo_id,
+            "kept": {
+                "local": kept.local,
+                "collided": kept.collided,
+            },
+            "instruction": line,
+        }),
+        line,
+        exit: 2,
+    })
+}
+
+fn hook_kept_work_refusal_for(
+    repo_id: &str,
+    ran: &Result<SyncOutcome, CliError>,
+    right: &PublishRight,
+    signed_in: bool,
+) -> Option<CliError> {
+    if std::env::var_os(AGENT_HOOK_FAIL_ON_KEPT_WORK).is_some()
+        && matches!(ran, Ok(SyncOutcome::Synced { .. } | SyncOutcome::NoChanges))
+        && right.publishes() == Some(false)
+    {
+        right
+            .kept()
+            .and_then(|kept| hook_kept_work_refusal(repo_id, &kept, signed_in))
+    } else {
+        None
+    }
+}
+
 // ---- syns sync --------------------------------------------------------
 
 /// Converge the working copy the working directory stands in, publishing
@@ -667,6 +706,9 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
     };
 
     let ran = run.await;
+    if let Some(err) = hook_kept_work_refusal_for(&repo_id, &ran, &right, signed_in) {
+        return Err(err);
+    }
     warn_kept_work(&ran, &right, signed_in);
     match ran {
         Ok(outcome) => render_outcome(output, Some(&repo_id), outcome, None),
@@ -869,6 +911,26 @@ mod tests {
             error: error.into(),
             context: None,
         }
+    }
+
+    #[test]
+    fn agent_hook_kept_work_refusal_uses_structured_kept_work() {
+        let kept = KeptWork {
+            repo: "ana/notes".to_string(),
+            local: 1,
+            collided: vec!["note.md".to_string()],
+        };
+        let err = hook_kept_work_refusal("ana/notes", &kept, true).expect("kept work refused");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.to_string(),
+            "warning: 1 local change(s) kept here, not published — you can read ana/notes but not write to it; kept your version of note.md, which the workspace also changed"
+        );
+        let document = err.json_value().expect("sync refusal document");
+        assert_eq!(document["outcome"], "kept_work");
+        assert_eq!(document["repo"], "ana/notes");
+        assert_eq!(document["kept"]["local"], 1);
+        assert_eq!(document["kept"]["collided"], json!(["note.md"]));
     }
 
     fn key(outcome: &SyncOutcome) -> &'static str {
