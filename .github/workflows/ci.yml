@@ -52,6 +52,9 @@ jobs:
       # zip (`extract_binary`, cfg windows); t10 builds a zip fixture only here.
       - run: cargo test --locked --test cli_integration upgrade
       - run: cargo test --locked --lib commands::upgrade
+      # A `\` in a watched path is an ordinary character, where the matcher
+      # itself would read it as a separator on Windows.
+      - run: cargo test --locked --lib read::watched
       # The only lint over cfg(windows) code; the ubuntu job cannot see it.
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
 

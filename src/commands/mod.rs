@@ -35,5 +35,7 @@ pub mod teams;
 pub mod upgrade;
 pub mod users;
 pub mod watch;
+mod watch_yaml;
+pub mod webhooks;
 pub mod whoami;
 pub mod write;

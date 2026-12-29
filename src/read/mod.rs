@@ -15,6 +15,7 @@ pub mod run;
 pub mod store;
 pub mod v2;
 pub mod view;
+pub mod watched;
 
 use crate::auth::token::TokenStore;
 use crate::client::SynsClient;

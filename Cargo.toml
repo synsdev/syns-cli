@@ -21,8 +21,11 @@ path = "src/main.rs"
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.13", features = ["json", "query", "gzip", "zstd"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 serde_yaml = "0.9"
+# The parser under `serde_yaml`, asked for a block's events to bound what its
+# aliases reach before it is read (`commands::watch_yaml`).
+unsafe-libyaml = "0.2"
 sha1 = "0.11"
 base64 = "0.22"
 bytes = "1.11"
@@ -35,6 +38,8 @@ hyper-util = { version = "0.1", default-features = false, features = ["client-le
 tower-layer = "0.3"
 tower-service = "0.3"
 comfy-table = "7"
+# A server's times, shown in this computer's own zone (`commands::webhooks`).
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 console = "0.16"
 dirs = "6"
 url = "2"

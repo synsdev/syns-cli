@@ -713,7 +713,8 @@ fn repo_create_refuses_the_nouns_update_options() {
 /// stand beside it, `unregistered` in `CLI_IA.md` alike.
 /// `checkouts` stands beside `repos` (cli-checkouts-on-this-machine).
 /// `guide` stands first, the help listing's first command row
-/// (syns-guide-for-agents). `watch` stands after `diff` (syns-watch).
+/// (syns-guide-for-agents). `watch` stands after `diff` (syns-watch),
+/// and `webhooks` after it (roadmap-122-webhooks).
 const REGISTERED: &[(&str, &[&str])] = &[
     (
         "",
@@ -738,6 +739,7 @@ const REGISTERED: &[(&str, &[&str])] = &[
             "history",
             "diff",
             "watch",
+            "webhooks",
             "revert",
             "repo",
             "repos",
@@ -764,6 +766,7 @@ const REGISTERED: &[(&str, &[&str])] = &[
     ("history", &["show"]),
     ("repo", &["list", "create"]),
     ("collaborators", &["add", "role", "remove"]),
+    ("webhooks", &["add", "resume", "remove"]),
     ("links", &["add", "update", "remove", "reorder"]),
     (
         "teams",

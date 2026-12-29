@@ -23,6 +23,7 @@ use crate::client::{
     encode_path_segments, hash_mismatch, jittered, read_body, send_unretried,
 };
 use crate::commands::diff_since::{self, Pages, ProvenanceOut, Span, changes_path, trimmed};
+use crate::commands::watch_yaml::aliases_reach_too_much;
 use crate::config::Config;
 use crate::errors::CliError;
 use crate::output::Output;
@@ -31,12 +32,13 @@ use crate::read::batch::{Ask, FILE_ALONE_BYTES, Frame, Sink, answer_frames, pack
 use crate::read::run::scaled;
 use crate::read::store::is_blob_hash;
 use crate::read::v2::{Attempt, Change, Changes, is_shaped};
+use crate::read::watched::WatchedPath;
 use crate::read::{
     bind_repository, counted_from, leaving_repository, refuse_empty_path,
     refuse_reference_spelling, repository_argument, repository_read_refusal,
     version_not_found_refusal,
 };
-use crate::repo::folder::{FolderScope, lies_under};
+use crate::repo::folder::FolderScope;
 
 /// The interval between the end of one cycle and the next poll, scaled by
 /// `_INTERNAL_SYNS_WAIT_PERCENT`.
@@ -95,7 +97,9 @@ async fn watch(config: &Config, output: &Output, args: WatchArgs) -> Result<(), 
     // A heading matches trimmed of white space at both ends (§ 4), so the
     // value is trimmed too (VERIFY O1).
     let sections = named(args.sections, "--section", true)?;
-    let watched = watched_paths(folder.as_ref(), &args.paths)?;
+    let watched = watched_paths(folder.as_ref(), &args.paths)?
+        .map(|paths| paths.into_iter().map(WatchedPath::of).collect())
+        .transpose()?;
     let changes_path = changes_path(folder.as_ref(), None)?;
     let client = SynsClient::new(config.server_url())?.bulk_reads();
     let run = Watch {
@@ -114,7 +118,7 @@ async fn watch(config: &Config, output: &Output, args: WatchArgs) -> Result<(), 
 
 /// Each `--field` or `--section` value, trimmed of white space where
 /// `trim`, refused empty, each kept once in the order first typed.
-fn named(values: Vec<String>, flag: &str, trim: bool) -> Result<Vec<String>, CliError> {
+pub(crate) fn named(values: Vec<String>, flag: &str, trim: bool) -> Result<Vec<String>, CliError> {
     let mut kept: Vec<String> = Vec::new();
     for value in values {
         let value = if trim {
@@ -138,7 +142,7 @@ fn named(values: Vec<String>, flag: &str, trim: bool) -> Result<Vec<String>, Cli
 /// watched: no PATH, or one naming the root or the scoped folder. At a
 /// root, an empty PATH and one opening with `/` are refused as inside a
 /// folder; every PATH is checked before any is used.
-fn watched_paths(
+pub(crate) fn watched_paths(
     folder: Option<&FolderScope>,
     typed: &[String],
 ) -> Result<Option<Vec<String>>, CliError> {
@@ -310,7 +314,7 @@ struct Watch {
     address: String,
     token: Option<String>,
     folder: Option<FolderScope>,
-    watched: Option<Vec<String>>,
+    watched: Option<Vec<WatchedPath>>,
     changes_path: Option<String>,
     fields: Vec<String>,
     sections: Vec<String>,
@@ -466,11 +470,7 @@ impl Watch {
         let Some(watched) = &self.watched else {
             return true;
         };
-        let at = |path: &str| {
-            watched
-                .iter()
-                .any(|w| path == w.as_str() || lies_under(path, w))
-        };
+        let at = |path: &str| watched.iter().any(|w| w.covers(path));
         at(&change.path) || change.old_path.as_deref().is_some_and(at)
     }
 
@@ -926,6 +926,9 @@ impl Doc {
                     .position(|l| fence_line(l, &["---", "..."]))?
                     + 1;
                 let yaml = lines[1..close].join("\n");
+                if aliases_reach_too_much(&yaml) {
+                    return None;
+                }
                 match serde_yaml::from_str::<serde_yaml::Value>(&yaml).ok()? {
                     serde_yaml::Value::Mapping(mapping) => Some((close, mapping)),
                     _ => None,
@@ -1123,6 +1126,36 @@ mod tests {
                 .as_deref(),
             Some("```\n## Not\n```\nend")
         );
+    }
+
+    // The vectors the server reads alike, a webhook's fields and sections
+    // being these (work/roadmap-122-webhooks FEATURE_SPEC § 5.2).
+    #[test]
+    fn the_shared_documents_read_as_the_server_reads_them() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/watch-documents.json"))
+                .unwrap();
+        for case in fixture["documents"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let read = doc(case["text"].as_str().unwrap());
+            match case["fields"].as_object() {
+                None => assert!(read.front.is_empty(), "{name}: no frontmatter"),
+                Some(fields) => {
+                    assert!(!read.front.is_empty(), "{name}: frontmatter");
+                    for (key, text) in fields {
+                        let value = serde_json::to_string(&read.field(key)).unwrap();
+                        assert_eq!(value, text.as_str().unwrap(), "{name}: {key}");
+                    }
+                }
+            }
+            for (heading, body) in case["sections"].as_object().into_iter().flatten() {
+                assert_eq!(
+                    read.section(heading).as_deref(),
+                    body.as_str(),
+                    "{name}: {heading}"
+                );
+            }
+        }
     }
 
     #[test]

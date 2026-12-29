@@ -389,6 +389,12 @@ pub enum ApiErrorContext {
     NotFoundMessage {
         message: String,
     },
+    /// work/roadmap-122-webhooks: the line of a `404` on a webhook's own
+    /// entries, rendered in place of the registered one: no such webhook of
+    /// the caller's, or a server that has none.
+    Webhook {
+        line: String,
+    },
     /// Issue 160 (D-250 §2): the refusal line of a `404` that named the
     /// repository — absent and unreadable alike — rendered in place of
     /// the registered line, code `repo_not_found`.
@@ -640,6 +646,35 @@ impl CliError {
         }
     }
 
+    /// A `404` served with `message`, its line put in place of the
+    /// registered one; every other error passes through unchanged.
+    fn webhook_line(self, message: &str, line: impl FnOnce() -> String) -> CliError {
+        match self {
+            CliError::Api {
+                status: Some(404),
+                error,
+                context: Some(ApiErrorContext::NotFoundMessage { message: served }),
+            } if served == message => CliError::Api {
+                status: Some(404),
+                error,
+                context: Some(ApiErrorContext::Webhook { line: line() }),
+            },
+            other => other,
+        }
+    }
+
+    /// The refusal of a webhook's entry where the server answers the route
+    /// as no route: it predates webhooks.
+    pub fn no_webhooks_or(self) -> CliError {
+        self.webhook_line("Not found", || "this server has no webhooks".to_string())
+    }
+
+    /// `no_webhooks_or`, and `id` named where the caller has no such webhook.
+    pub fn webhook_or(self, id: &str) -> CliError {
+        self.webhook_line("Webhook not found", || format!("webhook not found: {id}"))
+            .no_webhooks_or()
+    }
+
     /// Puts the repository-not-found line on a `404` (issue 160); every
     /// other variant and status passes through unchanged.
     pub fn with_repo_not_found_context(self, line: String) -> CliError {
@@ -785,7 +820,8 @@ impl std::fmt::Display for CliError {
         match self {
             CliError::Api {
                 status: Some(404),
-                context: Some(ApiErrorContext::RepoNotFound { line }),
+                context:
+                    Some(ApiErrorContext::RepoNotFound { line } | ApiErrorContext::Webhook { line }),
                 ..
             } => write!(f, "{line}"),
             CliError::Api {

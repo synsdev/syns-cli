@@ -11,6 +11,7 @@ use syns_cli::commands::repos::ReposArgs;
 use syns_cli::commands::sync::ResolutionAction;
 use syns_cli::commands::teams::TeamsAction;
 use syns_cli::commands::upgrade::UpgradeArgs;
+use syns_cli::commands::webhooks::WebhooksAction;
 use syns_cli::read::RepoScopeArgs;
 
 /// The environment a run reads beside its flags (roadmap 277).
@@ -373,7 +374,8 @@ enum Commands {
     /// poll that printed. Each line names the version, the path, what changed and who published
     /// it through what.
     Watch {
-        /// Watch these paths and what lies under them (all where none is given)
+        /// Watch these paths and what lies under them, or a pattern such as 'docs/*' or
+        /// 'work/*/messages/**' (all where none is given)
         #[arg(value_name = "PATH")]
         paths: Vec<String>,
         /// Report a path only when this frontmatter key's value changed (repeatable)
@@ -391,6 +393,15 @@ enum Commands {
         /// Watch another repository, as OWNER/NAME
         #[arg(long, value_name = "OWNER/NAME", value_parser = read::parse_repo_id)]
         repo: Option<String>,
+    },
+    /// Call another service when files change, and list your webhooks
+    ///
+    /// List your webhooks, in every workspace, each calling an address of yours when files
+    /// change; add, resume or remove one with the commands below. Nothing has to stay running
+    /// here: the server sends the calls. To follow changes in this terminal, use `syns watch`.
+    Webhooks {
+        #[command(subcommand)]
+        action: Option<WebhooksAction>,
     },
     /// Revert a file to a previous version, published as one commit against --parent
     Revert {
@@ -914,6 +925,9 @@ async fn run(
                 repo,
             };
             commands::watch::cmd_watch(config, output, args).await?
+        }
+        Commands::Webhooks { action } => {
+            commands::webhooks::cmd_webhooks(config, output, action).await?
         }
         Commands::Diff {
             from,

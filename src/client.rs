@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::commands::webhooks::{AddRequest, Added, Resumed, WebhookList};
 use crate::errors::{ApiErrorContext, CliError, EdgeRejecter};
 
 // --- Domain Enums ---
@@ -2537,6 +2538,57 @@ impl SynsClient {
             None => send_bounded(request, 0).await?,
         };
         process_response_raw(response).await
+    }
+
+    /// The caller's webhooks, newest first (`EP-list-webhooks`).
+    pub async fn list_webhooks(
+        &self,
+        token: &str,
+    ) -> Result<(WebhookList, serde_json::Value), CliError> {
+        let request = self.client.get(self.webhooks_url(None)?);
+        process_response_raw(send_bounded(request.bearer_auth(token), 0).await?).await
+    }
+
+    /// Adds a webhook (`EP-add-webhook`), answered with its signing secret.
+    pub async fn add_webhook(
+        &self,
+        token: &str,
+        request: &AddRequest,
+    ) -> Result<(Added, serde_json::Value), CliError> {
+        let body = json_body(request)?.unwrap_or_default();
+        let len = body.len();
+        let request = self
+            .client
+            .post(self.webhooks_url(None)?)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        process_response_raw(send_bounded(request, len).await?).await
+    }
+
+    /// Starts a webhook again from its place (`EP-resume-webhook`).
+    pub async fn resume_webhook(
+        &self,
+        token: &str,
+        id: &str,
+    ) -> Result<(Resumed, serde_json::Value), CliError> {
+        let url = format!("{}/resume", self.webhooks_url(Some(id))?);
+        let request = self.client.post(url).bearer_auth(token);
+        process_response_raw(send_bounded(request, 0).await?).await
+    }
+
+    /// Removes a webhook (`EP-remove-webhook`).
+    pub async fn remove_webhook(&self, token: &str, id: &str) -> Result<(), CliError> {
+        let request = self.client.delete(self.webhooks_url(Some(id))?);
+        process_empty_response(send_bounded(request.bearer_auth(token), 0).await?).await
+    }
+
+    fn webhooks_url(&self, id: Option<&str>) -> Result<String, CliError> {
+        let base = format!("{}/api/v1/me/webhooks", self.base_url);
+        Ok(match id {
+            None => base,
+            Some(id) => format!("{base}/{}", address_segment("ID", id)?),
+        })
     }
 
     /// Creates an empty repository under the caller (`EP-create-repo`).

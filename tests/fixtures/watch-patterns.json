@@ -1,0 +1,170 @@
+{
+  "note": "A watched PATH and the file paths it covers, in `syns watch` and in a webhook. Byte-equal in synsdev/syns and synsdev/syns-cli, where a test of each reads it. `globMisses` are the matches `syns glob` leaves out for the same text; \"other\" where it reads one of the characters as its own.",
+  "paths": [
+    {
+      "path": "work/*/messages/**",
+      "matches": ["work/x/messages/a.md", "work/x/messages/d/b.md", "work/.x/messages/a.md"],
+      "misses": [
+        "work/x/work.md",
+        "work/messages/a.md",
+        "work/x/y/messages/a.md",
+        "a/work/x/messages/a.md",
+        "work/x/messages"
+      ]
+    },
+    {
+      "path": "docs/*",
+      "matches": ["docs/a.md", "docs/.hidden"],
+      "misses": ["docs/d/b.md", "docs2/a.md", "docs"]
+    },
+    {
+      "path": "docs/**",
+      "matches": ["docs/a.md", "docs/d/b.md"],
+      "misses": ["docs2/a.md", "docs"]
+    },
+    {
+      "path": "*.md",
+      "matches": ["a.md", ".md"],
+      "misses": ["d/a.md", "a.MD", "a.md5"]
+    },
+    {
+      "path": "**/*.md",
+      "matches": ["a.md", "d/a.md", "d/e/a.md"],
+      "misses": ["a.txt"]
+    },
+    {
+      "path": "a**b",
+      "matches": ["ab", "axb", "axxb"],
+      "misses": ["a/b", "ab/c.md/d"],
+      "globMisses": ["ab/c.md"]
+    },
+    {
+      "path": "work/*/messages",
+      "matches": ["work/x/messages/a.md", "work/x/messages/d/b.md", "work/x/messages"],
+      "misses": ["work/x/work.md", "work/messages/a.md", "work/x/messages2"],
+      "globMisses": ["work/x/messages/a.md", "work/x/messages/d/b.md"]
+    },
+    {
+      "path": "work/*/messages/",
+      "matches": ["work/x/messages/a.md", "work/x/messages/d/b.md", "work/x/messages"],
+      "misses": ["work/x/work.md", "work/messages/a.md"],
+      "globMisses": ["work/x/messages/a.md", "work/x/messages/d/b.md", "work/x/messages"]
+    },
+    {
+      "path": "x*y",
+      "matches": ["x*y/a.md", "x*y", "xzy", "xy"],
+      "misses": ["xzy/a", "x/y"],
+      "globMisses": ["x*y/a.md"]
+    },
+    {
+      "path": "**",
+      "matches": ["a.md", "d/e/a.md"],
+      "misses": []
+    },
+    {
+      "path": "**/x",
+      "matches": ["x", "d/x", "d/e/x", "x/a.md", "d/x/a.md"],
+      "misses": ["dx", "xd/a.md"],
+      "globMisses": ["x/a.md", "d/x/a.md"]
+    },
+    {
+      "path": "a/**/b",
+      "matches": ["a/b", "a/x/b", "a/x/y/b", "a/b/c.md"],
+      "misses": ["ab", "a/xb"],
+      "globMisses": ["a/b/c.md"]
+    },
+    {
+      "path": "a/**/b/*.md",
+      "matches": ["a/b/c.md", "a/x/b/c.md", "a/b/b/c.md"],
+      "misses": ["a/b/x/c.md"]
+    },
+    {
+      "path": "**/a/**/*.md",
+      "matches": ["a/x.md", "p/a/q/r/x.md"],
+      "misses": ["b/x.md"]
+    },
+    {
+      "path": "a/***",
+      "matches": ["a/b"],
+      "misses": ["a/b/c"]
+    },
+    {
+      "path": "*a*b*c",
+      "matches": ["abc", "xaxbxc", "aabbcc", "abcbc"],
+      "misses": ["acb", "abcd", "a/bc"]
+    },
+    {
+      "path": "*ab*ab",
+      "matches": ["abab", "ababab", "xabyab"],
+      "misses": ["ab", "aba"]
+    },
+    {
+      "path": "[*].md",
+      "matches": ["[x].md", "[].md"],
+      "misses": ["x.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "q?*.md",
+      "matches": ["q?x.md", "q?.md"],
+      "misses": ["qax.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "{a,b}*",
+      "matches": ["{a,b}c"],
+      "misses": ["ac", "bc", "a"],
+      "globMisses": "other"
+    },
+    {
+      "path": "b\\*.md",
+      "matches": ["b\\c.md", "b\\.md"],
+      "misses": ["b/c.md", "b*.md", "bc.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "café/*",
+      "matches": ["café/a.md"],
+      "misses": ["cafe/a.md", "café/a.md"]
+    },
+    {
+      "path": "日*",
+      "matches": ["日本.md"],
+      "misses": ["本.md"]
+    },
+    {
+      "path": "docs",
+      "matches": ["docs", "docs/a.md", "docs/d/b.md"],
+      "misses": ["docs2/a.md", "x/docs"]
+    },
+    {
+      "path": "a[1].md",
+      "matches": ["a[1].md"],
+      "misses": ["a1.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "q?.md",
+      "matches": ["q?.md"],
+      "misses": ["qa.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "{x}.md",
+      "matches": ["{x}.md"],
+      "misses": ["x.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "b\\c.md",
+      "matches": ["b\\c.md"],
+      "misses": ["bc.md", "b/c.md"],
+      "globMisses": "other"
+    },
+    {
+      "path": "Docs/*",
+      "matches": ["Docs/a.md"],
+      "misses": ["docs/a.md"]
+    }
+  ]
+}
