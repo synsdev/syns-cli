@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "syns"
-version = "0.3.39"
+version = "0.3.40"
 dependencies = [
  "assert_cmd",
  "base64",
