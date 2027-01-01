@@ -11,6 +11,7 @@ mod commit_help_test;
 mod common;
 mod convergence_test;
 mod diff_since_test;
+mod env_token_test;
 mod explore_test;
 mod folder_scope_test;
 mod folder_working_copy_test;

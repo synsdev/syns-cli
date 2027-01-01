@@ -17,7 +17,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::auth::token::TokenStore;
+use crate::auth::token::{TokenStore, or_refused_env_token};
 use crate::client::{
     ANSWER_STALL, SynsClient, VersionEntry, VersionListResponse, check_response,
     encode_path_segments, hash_mismatch, jittered, read_body, send_unretried,
@@ -61,6 +61,7 @@ pub struct WatchArgs {
 pub async fn cmd_watch(config: &Config, output: &Output, args: WatchArgs) -> Result<(), CliError> {
     match watch(config, output, args).await {
         Err(err) if output.is_json() => {
+            let err = or_refused_env_token(err, config).await;
             emit(&err.json_document().to_string());
             std::process::exit(err.exit_code());
         }

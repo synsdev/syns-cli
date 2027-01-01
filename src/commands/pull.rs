@@ -644,11 +644,10 @@ async fn pull_folder_alone(
         .await
     {
         Ok(raw) => raw.bytes,
-        Err(CliError::Api {
-            status: Some(404),
-            ref error,
-            ..
-        }) if error == "not_found" => return Err(unmarked()),
+        // A repository the caller cannot read holds no marker to miss.
+        Err(err) if is_not_found(&err) && !err.names_missing_repository() => {
+            return Err(unmarked());
+        }
         Err(err) => return Err(err),
     };
     let marked = std::str::from_utf8(&marker)

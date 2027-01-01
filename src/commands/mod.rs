@@ -28,6 +28,7 @@ pub mod repo;
 pub mod repos;
 pub mod revert;
 pub mod rm;
+pub mod setup_token;
 pub mod share;
 pub mod status;
 pub mod sync;

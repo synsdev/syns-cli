@@ -254,6 +254,8 @@ struct FakeRepo {
     /// A reader's sync: every request carrying no credential answered
     /// `404 not_found`, as a private repository answers a stranger.
     private: bool,
+    /// The account every credential is read as, no one where none is set.
+    account: Option<String>,
 }
 
 /// A writer landing in the folder while a run reads the head: each raw
@@ -317,6 +319,13 @@ impl FakeRepo {
         self.arrived.push(std::time::Instant::now());
         if self.private && !req.authorized {
             return Some(Answer::json(404, error_body("not_found")));
+        }
+        if req.target == "/api/auth/get-session" {
+            let session = self.account.as_ref().map(|username| {
+                json!({"user": {"id": "u", "username": username, "name": "N",
+                                "email": "n@example.com", "image": null}})
+            });
+            return Some(Answer::json(200, json!(session).to_string()));
         }
         let (route, query) = req.target.split_once('?').unwrap_or((&req.target, ""));
         let params: HashMap<String, String> = query
@@ -805,6 +814,11 @@ impl Fake {
     /// Answer every request carrying no credential `404 not_found`.
     pub(crate) fn make_private(&self) {
         self.repo.lock().unwrap().private = true;
+    }
+
+    /// Read every credential as `username`'s.
+    pub(crate) fn sign_in(&self, username: &str) {
+        self.repo.lock().unwrap().account = Some(username.to_string());
     }
 
     /// How many times the repository's record (`EP-get-repo`) was read.
@@ -8127,6 +8141,26 @@ async fn syns_at(fake: &Fake, dir: &Path, signed_in: bool, args: &[&str]) -> std
     .unwrap()
 }
 
+/// The binary run in `dir` against `fake` with `SYNS_TOKEN` at `token`.
+async fn syns_under(fake: &Fake, dir: &Path, token: &str, args: &[&str]) -> std::process::Output {
+    let uri = fake.uri.clone();
+    let cwd = dir.to_path_buf();
+    let token = token.to_string();
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    tokio::task::spawn_blocking(move || {
+        assert_cmd::Command::cargo_bin("syns")
+            .unwrap()
+            .env("SYNS_URL", uri)
+            .env("SYNS_TOKEN", token)
+            .current_dir(cwd)
+            .args(&args)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap()
+}
+
 /// The hidden Grok Build hook adapter run in `dir` against `fake` with the
 /// test credential. Its own child `syns` process is the production path.
 async fn grok_hook_at(fake: &Fake, dir: &Path, input: String) -> std::process::Output {
@@ -8964,4 +8998,85 @@ async fn a_signed_out_continue_of_a_private_workspace_asks_for_a_sign_in() {
         assert!(r.copy.resolution().unwrap().is_none());
         assert!(r.fake.push_bodies().is_empty());
     }
+}
+
+// ---- SYNS_TOKEN in a public workspace (item a-token-for-reusable-cloud-environments)
+
+const TOKEN_REFUSED: &str =
+    "error: SYNS_TOKEN was refused \u{2014} make a new one with 'syns setup-token'\n";
+
+/// E21, E32: a public workspace answers a refused token as signed out, with
+/// no role. A sync that has work to publish says the token was refused and
+/// writes nothing; a pull meeting the same collision takes the head as
+/// before, and so does the sync of an account that only reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_refused_token_ends_a_sync_with_work_to_publish_and_no_pull() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n"), ("c.md", "c0\n")]).await;
+    r.fake.admit_as(Some(Value::Null));
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    let h1 = r
+        .fake
+        .commit_changes(&[("a.md", Some("theirs\n")), ("c.md", Some("c1\n"))]);
+
+    let synced = syns_under(&r.fake, &r.dir, "refused", &["sync"]).await;
+    assert_eq!(exit_of(&synced), Some(1), "{}", told(&synced));
+    assert_eq!(
+        String::from_utf8_lossy(&synced.stderr),
+        TOKEN_REFUSED,
+        "{}",
+        told(&synced)
+    );
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert_eq!(read(&r.dir, "c.md"), "c0\n");
+    assert_eq!(r.copy.base().unwrap().commit_sha(), Some(r.h0.as_str()));
+
+    let pulled = syns_under(&r.fake, &r.dir, "refused", &["pull"]).await;
+    assert_eq!(exit_of(&pulled), Some(0), "{}", told(&pulled));
+    assert_eq!(read(&r.dir, "a.md"), "mine\n");
+    assert_eq!(read(&r.dir, "c.md"), "c1\n");
+    assert_eq!(r.copy.base().unwrap().commit_sha(), Some(h1.as_str()));
+
+    r.fake.sign_in("ben-t");
+    let reads = syns_under(&r.fake, &r.dir, "good", &["sync"]).await;
+    assert_eq!(exit_of(&reads), Some(0), "{}", told(&reads));
+    assert_eq!(
+        warnings(&reads),
+        vec![format!("warning: 1 {READER_WARNING}{KEPT_A}")]
+    );
+}
+
+/// E31: a refused token's continue leaves the resolution and its snapshots
+/// standing, so the same command under a good token publishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_refused_tokens_continue_keeps_the_resolution() {
+    let e = env().await;
+    let r = reader_checkout(&e, &[("a.md", "a0\n")]).await;
+    write_files(&r.dir, &[("a.md", "mine\n")]);
+    r.fake.commit_changes(&[("a.md", Some("theirs\n"))]);
+    let raised = syns_at(&r.fake, &r.dir, true, &["sync"]).await;
+    assert_eq!(exit_of(&raised), Some(4), "{}", told(&raised));
+    write_files(&r.dir, &[("a.md", "merged\n")]);
+    let snapshot = r.copy.local_snapshot().unwrap();
+
+    r.fake.admit_as(Some(Value::Null));
+    let refused = syns_under(&r.fake, &r.dir, "refused", &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&refused), Some(1), "{}", told(&refused));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        TOKEN_REFUSED,
+        "{}",
+        told(&refused)
+    );
+    assert!(r.copy.resolution().unwrap().is_some());
+    assert_eq!(r.copy.local_snapshot().unwrap().len(), snapshot.len());
+    assert_eq!(read(&r.dir, "a.md"), "merged\n");
+
+    r.fake.admit_as(None);
+    r.fake.sign_in("ben-t");
+    let landed = syns_under(&r.fake, &r.dir, "good", &["resolution", "continue"]).await;
+    assert_eq!(exit_of(&landed), Some(0), "{}", told(&landed));
+    assert_eq!(r.fake.head().1["a.md"], "merged\n");
 }

@@ -1,4 +1,4 @@
-use syns_cli::{commands, config, errors, output, read, write};
+use syns_cli::{auth, commands, config, errors, output, read, write};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use syns_cli::commands::collaborators::CollaboratorsAction;
@@ -18,6 +18,7 @@ use syns_cli::read::RepoScopeArgs;
 const ENVIRONMENT_HELP: &str = "\
 Environment:
   SYNS_URL     The server URL, as --server
+  SYNS_TOKEN   A token from 'syns setup-token', used in place of the stored login
   SYNS_CALLER  A name the program running syns gives itself, sent in the User-Agent as
                `syns/<version> (<name>)` and used in the server's logs only. Syns defines
                no values and reads no meaning from it; a name outside 1-32 characters of
@@ -589,6 +590,8 @@ enum Commands {
     },
     /// Upgrade the syns CLI binary to the latest release
     Upgrade(UpgradeArgs),
+    /// Print a token that signs in a cloud environment for a year, as SYNS_TOKEN
+    SetupToken {},
     /// Authenticate with the server
     Login {},
     /// Clear stored credentials
@@ -727,6 +730,7 @@ async fn run_cli() {
     let result = run(cli.command, &config, &output).await;
 
     if let Err(e) = result {
+        let e = auth::token::or_refused_env_token(e, &config).await;
         output.error(&e);
         std::process::exit(e.exit_code());
     }
@@ -1051,6 +1055,7 @@ async fn run(
         Commands::Links { action } => commands::links::cmd_links(config, output, action).await?,
         Commands::Teams { action } => commands::teams::cmd_teams(config, output, action).await?,
         Commands::Upgrade(args) => commands::upgrade::run(args, output).await?,
+        Commands::SetupToken {} => commands::setup_token::cmd_setup_token(config, output).await?,
         Commands::Login {} => commands::login::cmd_login(config, output).await?,
         Commands::Logout { purge } => commands::logout::cmd_logout(config, output, purge).await?,
         Commands::Whoami {} => commands::whoami::cmd_whoami(config, output).await?,

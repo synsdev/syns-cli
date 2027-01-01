@@ -757,6 +757,7 @@ const REGISTERED: &[(&str, &[&str])] = &[
             "links",
             "teams",
             "upgrade",
+            "setup-token",
             "login",
             "logout",
             "whoami",

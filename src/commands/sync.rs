@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::auth::token::TokenStore;
+use crate::auth::token::{TokenStore, or_refused_env_token};
 use crate::client::{PushProvenance, SynsClient};
 use crate::commands::push::DEFAULT_COMMIT_MESSAGE;
 use crate::config::Config;
@@ -561,7 +561,7 @@ pub fn kept_work_line(kept: &KeptWork, signed_in: bool) -> Option<String> {
 /// asked otherwise.
 fn publish_right(token: Option<&str>) -> PublishRight {
     match token {
-        Some(_) => PublishRight::new(),
+        Some(_) => PublishRight::publishing(),
         None => PublishRight::signed_out(),
     }
 }
@@ -687,7 +687,7 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
                     Some(holder) => {
                         repo_id = holder.holder();
                         let copy = WorkingCopy::open_folder(config.stores(), &holder)?;
-                        right = PublishRight::new();
+                        right = PublishRight::publishing();
                         converge_with(
                             &client,
                             Some(token),
@@ -712,7 +712,10 @@ pub async fn cmd_sync(config: &Config, output: &Output, if_repo: bool) -> Result
     warn_kept_work(&ran, &right, signed_in);
     match ran {
         Ok(outcome) => render_outcome(output, Some(&repo_id), outcome, None),
-        Err(err) => render_error(output, Some(&repo_id), err),
+        Err(err) => {
+            let err = or_refused_env_token(err, config).await;
+            render_error(output, Some(&repo_id), err)
+        }
     }
 }
 
@@ -881,7 +884,10 @@ pub async fn cmd_resolution(
             }
             Ok(())
         }
-        Err(err) => render_error(output, Some(&repo_id), err),
+        Err(err) => {
+            let err = or_refused_env_token(err, config).await;
+            render_error(output, Some(&repo_id), err)
+        }
     }
 }
 

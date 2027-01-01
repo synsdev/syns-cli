@@ -271,6 +271,31 @@ fn invitation_refusals_name_the_next_move() {
     );
 }
 
+// Another person's invitation under `SYNS_TOKEN`: signing in as its invitee
+// is another token (work/a-token-for-reusable-cloud-environments, E33).
+#[test]
+#[serial]
+fn an_invitees_sign_in_is_a_token_where_one_is_the_credential() {
+    let listener = Listener::start(&[(403, "forbidden"), (403, "forbidden")]);
+    let (home, work) = directories();
+    for (verb, end) in [
+        ("accept", ", or ask the team for a new invitation"),
+        ("decline", ""),
+    ] {
+        let out = assert_cmd::Command::cargo_bin("syns")
+            .expect("the binary")
+            .current_dir(work.path())
+            .env("SYNS_CONFIG_DIR", home.path())
+            .env("SYNS_URL", &listener.url)
+            .env("SYNS_TOKEN", "a-token")
+            .args(["teams", verb, "inv1"])
+            .output()
+            .expect("run syns");
+        let line = format!("sign in as its invitee with: syns setup-token{end}");
+        assert!(stderr_of(&out).ends_with(&line), "{}", stderr_of(&out));
+    }
+}
+
 // SPEC u334 Tests, the row of this name.
 #[test]
 #[serial]
@@ -472,6 +497,8 @@ fn every_server_address_check_shares_one_refusal() {
     refused(
         rt.block_on(syns_cli::auth::device::DeviceAuthFlow::run(
             "http://example.invalid",
+            "syns-machine",
+            "login",
         ))
         .map(|_| ()),
     );

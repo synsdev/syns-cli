@@ -1,4 +1,5 @@
-use crate::auth::token::TokenStore;
+use crate::auth::token::{TokenStore, check_env_token, env_token_is_set};
+use crate::client::{SynsClient, check_response};
 use crate::config::Config;
 use crate::errors::CliError;
 use crate::output::Output;
@@ -11,36 +12,27 @@ const SIGN_OUT_TIMEOUT_SECS: u64 = 5;
 /// `syns logout [--purge]`: the credential gone from the machine, and
 /// under `--purge` every file of this OS user's content store too, for
 /// every account and server, whether or not a credential stood (D-242 §8).
+/// Under `SYNS_TOKEN` it ends that token and leaves the stored login alone.
 pub async fn cmd_logout(config: &Config, output: &Output, purge: bool) -> Result<(), CliError> {
     let store = TokenStore::new(config.credentials_path());
-    let token = store.read().ok().flatten();
-
-    // Roadmap 277: sent through the one client every request shares, held
-    // to its own short bound.
-    if let Some(token) = &token
-        && let Ok(client) = crate::client::api_client(config.server_url())
-    {
-        let url = format!("{}{SIGN_OUT_PATH}", config.server_url());
-        // better-auth's sign-out route declares a body schema and answers a
-        // body-less POST with 415, leaving the session live (issue 317).
-        let _ = client
-            .post(&url)
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(SIGN_OUT_TIMEOUT_SECS))
-            .json(&json!({}))
-            .send()
-            .await;
-    }
-
-    store.clear()?;
+    let message = if env_token_is_set() {
+        end_env_token(config, &store).await?;
+        "Ended the token in SYNS_TOKEN"
+    } else {
+        if let Ok(Some(token)) = store.read() {
+            let _ = sign_out(config, &token).await;
+        }
+        store.clear()?;
+        "Logged out"
+    };
 
     if purge {
         let removed = crate::read::store::purge(&config.store_roots())?;
         if output.is_json() {
-            output.json(&json!({"message": "Logged out", "removedBytes": removed}));
+            output.json(&json!({"message": message, "removedBytes": removed}));
         } else {
             output.success(&format!(
-                "Logged out; removed the local content store ({})",
+                "{message}; removed the local content store ({})",
                 crate::read::store::human_bytes(removed)
             ));
         }
@@ -48,12 +40,46 @@ pub async fn cmd_logout(config: &Config, output: &Output, purge: bool) -> Result
     }
 
     if output.is_json() {
-        output.json(&json!({"message": "Logged out"}));
+        output.json(&json!({"message": message}));
     } else {
-        output.success("Logged out");
+        output.success(message);
     }
 
     Ok(())
+}
+
+/// Ends the session of `token`. Roadmap 277: sent through the one client
+/// every request shares, held to its own short bound.
+async fn sign_out(config: &Config, token: &str) -> Result<(), CliError> {
+    let url = format!("{}{SIGN_OUT_PATH}", config.server_url());
+    // better-auth's sign-out route declares a body schema and answers a
+    // body-less POST with 415, leaving the session live (issue 317).
+    let response = crate::client::api_client(config.server_url())?
+        .post(&url)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(SIGN_OUT_TIMEOUT_SECS))
+        .json(&json!({}))
+        .send()
+        .await?;
+    check_response(response).await.map(|_| ())
+}
+
+/// Ends the token in `SYNS_TOKEN`, which nothing else lists or ends. The
+/// server answers `200` to a sign-out that ended nothing, so the token is
+/// known to be a session before it and to be none after it.
+async fn end_env_token(config: &Config, store: &TokenStore) -> Result<(), CliError> {
+    let client = SynsClient::new(config.server_url())?;
+    check_env_token(&client).await?;
+    if let Some(token) = store.read()? {
+        sign_out(config, &token).await?;
+    }
+    match check_env_token(&client).await {
+        Err(CliError::AuthRequired) => Ok(()),
+        Ok(()) => Err(CliError::Io {
+            message: "could not end the token in SYNS_TOKEN".into(),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

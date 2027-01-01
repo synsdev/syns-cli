@@ -873,6 +873,11 @@ impl std::fmt::Display for CliError {
                 error,
                 ..
             } => write!(f, "network error: {error}"),
+            // Under `SYNS_TOKEN` a missing login is never the cause.
+            CliError::AuthRequired if crate::auth::token::env_token_is_set() => write!(
+                f,
+                "SYNS_TOKEN was refused \u{2014} make a new one with 'syns setup-token'"
+            ),
             CliError::AuthRequired => {
                 write!(f, "authentication required \u{2014} run 'syns login' first")
             }

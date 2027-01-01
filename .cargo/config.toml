@@ -1,0 +1,4 @@
+# No test reads the token of the machine it runs on: whatever cargo runs, and
+# what that starts, has `SYNS_TOKEN` empty, which is unset.
+[env]
+SYNS_TOKEN = { value = "", force = true }

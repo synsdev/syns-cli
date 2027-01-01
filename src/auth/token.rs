@@ -1,9 +1,66 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::client::SynsClient;
+use crate::config::Config;
 use crate::errors::CliError;
 
 #[cfg(unix)]
 const CREDENTIALS_FILE_MODE: u32 = 0o600;
+
+/// Whether `TokenStore::read` answered this run from `SYNS_TOKEN`.
+static ENV_TOKEN_READ: AtomicBool = AtomicBool::new(false);
+
+/// The token `SYNS_TOKEN` gives, white space around it dropped: none where
+/// it is unset or empty, and refused where it is no token, one being
+/// printable ASCII throughout. The one place that reads the variable. Its
+/// value goes into no message, and so neither does a `VarError`, which
+/// prints it.
+fn env_token() -> Option<Result<String, CliError>> {
+    let value = std::env::var_os("SYNS_TOKEN")?;
+    match value.to_str().map(str::trim) {
+        Some("") => None,
+        Some(token) if token.bytes().all(|b| b.is_ascii_graphic()) => Some(Ok(token.to_string())),
+        _ => Some(Err(CliError::AuthRequired)),
+    }
+}
+
+/// Whether `SYNS_TOKEN` stands in place of the stored login.
+pub fn env_token_is_set() -> bool {
+    env_token().is_some()
+}
+
+/// Asks the server whose session the token in `SYNS_TOKEN` is:
+/// `AuthRequired` where it is no one's, or is no token, which is sent
+/// nowhere. Nothing is asked where the variable is not set.
+pub async fn check_env_token(client: &SynsClient) -> Result<(), CliError> {
+    match env_token() {
+        Some(token) => client.get_session(&token?).await.map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// The refusal a run ends on, a `404` traced to its cause where the run's
+/// credential was `SYNS_TOKEN`: the server answers a read under a refused
+/// token as a signed-out one, so a private workspace is not found.
+pub async fn or_refused_env_token(err: CliError, config: &Config) -> CliError {
+    let not_found = matches!(
+        err,
+        CliError::Api {
+            status: Some(404),
+            ..
+        }
+    );
+    if !not_found || !ENV_TOKEN_READ.load(Ordering::Relaxed) {
+        return err;
+    }
+    match SynsClient::new(config.server_url()) {
+        Ok(client) if matches!(check_env_token(&client).await, Err(CliError::AuthRequired)) => {
+            CliError::AuthRequired
+        }
+        _ => err,
+    }
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Credentials {
@@ -12,6 +69,9 @@ struct Credentials {
     username: Option<String>,
 }
 
+/// The credential a run signs in with: `SYNS_TOKEN` where it is set, and the
+/// login stored at `credentials_path` otherwise. Only the login is written
+/// and cleared.
 pub struct TokenStore {
     credentials_path: PathBuf,
 }
@@ -21,7 +81,14 @@ impl TokenStore {
         TokenStore { credentials_path }
     }
 
+    /// The token, none where the run is signed out. The stored login is not
+    /// opened where `SYNS_TOKEN` is set, whatever that holds.
     pub fn read(&self) -> Result<Option<String>, CliError> {
+        if let Some(token) = env_token() {
+            ENV_TOKEN_READ.store(true, Ordering::Relaxed);
+            return token.map(Some);
+        }
+
         let contents = match std::fs::read_to_string(&self.credentials_path) {
             Ok(c) => c,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -44,7 +111,13 @@ impl TokenStore {
         Ok(Some(credentials.token))
     }
 
+    /// The username stored beside the login, none under `SYNS_TOKEN`, whose
+    /// account only its session names.
     pub fn read_username(&self) -> Result<Option<String>, CliError> {
+        if env_token_is_set() {
+            return Ok(None);
+        }
+
         let contents = match std::fs::read_to_string(&self.credentials_path) {
             Ok(c) => c,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

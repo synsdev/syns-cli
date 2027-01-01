@@ -5,9 +5,6 @@ const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 const SLOW_DOWN_INCREMENT_SECS: u64 = 5;
 const MAX_POLL_INTERVAL_SECS: u64 = 60;
 const MAX_EXPIRES_IN_SECS: u64 = 3600;
-/// The client `syns login` asks as: the Syns CLI on a computer it names (`EP-device-code`), so the login the
-/// approval makes may join that account's door as a machine of that name.
-const CLIENT_ID: &str = "syns-machine";
 const DEVICE_CODE_PATH: &str = "/api/auth/device/code";
 const DEVICE_TOKEN_PATH: &str = "/api/auth/device/token";
 
@@ -16,7 +13,7 @@ const MACHINE_MAX_CHARS: usize = 255;
 /// What is sent as the computer's name when the system gives none.
 const MACHINE_FALLBACK: &str = "machine";
 
-/// The name `syns login` sends as `machine`: the system's own, as it gives it, unshaped (the server makes the
+/// The name sent as `machine`: the system's own, as it gives it, unshaped (the server makes the
 /// kept name from it). Cut to 255 characters; `machine` when there is none or it is empty.
 pub(crate) fn machine_name_of(raw: Option<&str>) -> String {
     match raw {
@@ -155,7 +152,14 @@ enum PollAction {
     Error(CliError),
 }
 
-fn classify_poll_error(error: &str, current_interval: u64) -> PollAction {
+/// The refusal of a code that ran out, naming the command that asks for another.
+fn code_expired(command: &str) -> CliError {
+    CliError::Io {
+        message: format!("device code expired \u{2014} please run 'syns {command}' again"),
+    }
+}
+
+fn classify_poll_error(error: &str, current_interval: u64, command: &str) -> PollAction {
     match error {
         "authorization_pending" => PollAction::Continue,
         "slow_down" => {
@@ -163,15 +167,13 @@ fn classify_poll_error(error: &str, current_interval: u64) -> PollAction {
                 (current_interval + SLOW_DOWN_INCREMENT_SECS).min(MAX_POLL_INTERVAL_SECS);
             PollAction::SlowDown(new_interval)
         }
-        "expired_token" => PollAction::Error(CliError::Io {
-            message: "device code expired \u{2014} please run 'syns login' again".into(),
-        }),
+        "expired_token" => PollAction::Error(code_expired(command)),
         "access_denied" => PollAction::Error(CliError::Io {
             message: "authorization was denied".into(),
         }),
         other => PollAction::Error(CliError::Api {
             status: Some(400),
-            error: format!("login failed: {other}"),
+            error: format!("{command} failed: {other}"),
             context: None,
         }),
     }
@@ -180,7 +182,11 @@ fn classify_poll_error(error: &str, current_interval: u64) -> PollAction {
 pub struct DeviceAuthFlow;
 
 impl DeviceAuthFlow {
-    pub async fn run(server_url: &str) -> Result<String, CliError> {
+    /// The token of a code the person approves in a browser, asked for as
+    /// `client_id` on the computer it names (`EP-device-code`): what its
+    /// session is follows from the client. `command` is the `syns` command
+    /// the refusals name.
+    pub async fn run(server_url: &str, client_id: &str, command: &str) -> Result<String, CliError> {
         // 1. HTTPS enforcement
         if !server_url.starts_with("https://") && !crate::config::is_localhost_url(server_url) {
             return Err(CliError::Config {
@@ -197,7 +203,7 @@ impl DeviceAuthFlow {
         let response = post_json(
             &client,
             &code_url,
-            &serde_json::json!({"client_id": CLIENT_ID, "machine": system_machine_name()}),
+            &serde_json::json!({"client_id": client_id, "machine": system_machine_name()}),
             server_url,
         )
         .await?;
@@ -250,9 +256,7 @@ impl DeviceAuthFlow {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining < std::time::Duration::from_secs(poll_interval_secs) {
-                return Err(CliError::Io {
-                    message: "device code expired \u{2014} please run 'syns login' again".into(),
-                });
+                return Err(code_expired(command));
             }
             tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
 
@@ -261,7 +265,7 @@ impl DeviceAuthFlow {
                 &token_url,
                 &TokenPollRequest {
                     device_code: device_code_response.device_code.clone(),
-                    client_id: CLIENT_ID.to_string(),
+                    client_id: client_id.to_string(),
                     grant_type: "urn:ietf:params:oauth:grant-type:device_code".to_string(),
                 },
                 server_url,
@@ -278,7 +282,7 @@ impl DeviceAuthFlow {
             if status == reqwest::StatusCode::BAD_REQUEST {
                 let error_body: TokenErrorResponse =
                     decode(response, "unexpected response from token endpoint").await?;
-                match classify_poll_error(&error_body.error, poll_interval_secs) {
+                match classify_poll_error(&error_body.error, poll_interval_secs, command) {
                     PollAction::Continue => continue,
                     PollAction::SlowDown(new_interval) => {
                         poll_interval_secs = new_interval;
@@ -300,7 +304,7 @@ mod tests {
 
     #[tokio::test]
     async fn https_enforcement_rejects_http() {
-        let result = DeviceAuthFlow::run("http://example.com").await;
+        let result = DeviceAuthFlow::run("http://example.com", "syns-machine", "login").await;
         assert!(
             matches!(result, Err(CliError::Config { ref message }) if message == crate::config::HTTPS_REQUIRED)
         );
@@ -308,13 +312,13 @@ mod tests {
 
     #[tokio::test]
     async fn https_enforcement_rejects_ftp() {
-        let result = DeviceAuthFlow::run("ftp://example.com").await;
+        let result = DeviceAuthFlow::run("ftp://example.com", "syns-machine", "login").await;
         assert!(matches!(result, Err(CliError::Config { .. })));
     }
 
     #[tokio::test]
     async fn https_enforcement_allows_localhost() {
-        let result = DeviceAuthFlow::run("http://localhost:3000").await;
+        let result = DeviceAuthFlow::run("http://localhost:3000", "syns-machine", "login").await;
         // Should NOT be a Config error — HTTPS check passed.
         // It will be ServerUnreachable since no server is running.
         assert!(!matches!(result, Err(CliError::Config { .. })));
@@ -323,37 +327,37 @@ mod tests {
 
     #[test]
     fn classify_poll_error_authorization_pending() {
-        let action = classify_poll_error("authorization_pending", 5);
+        let action = classify_poll_error("authorization_pending", 5, "login");
         assert!(matches!(action, PollAction::Continue));
     }
 
     #[test]
     fn classify_poll_error_slow_down_increments() {
-        let action = classify_poll_error("slow_down", 5);
+        let action = classify_poll_error("slow_down", 5, "login");
         assert!(matches!(action, PollAction::SlowDown(10)));
     }
 
     #[test]
     fn classify_poll_error_slow_down_caps_at_max() {
-        let action = classify_poll_error("slow_down", 58);
+        let action = classify_poll_error("slow_down", 58, "login");
         assert!(matches!(action, PollAction::SlowDown(60)));
     }
 
     #[test]
     fn classify_poll_error_expired_token() {
-        let action = classify_poll_error("expired_token", 5);
+        let action = classify_poll_error("expired_token", 5, "login");
         assert!(matches!(action, PollAction::Error(CliError::Io { .. })));
     }
 
     #[test]
     fn classify_poll_error_access_denied() {
-        let action = classify_poll_error("access_denied", 5);
+        let action = classify_poll_error("access_denied", 5, "login");
         assert!(matches!(action, PollAction::Error(CliError::Io { .. })));
     }
 
     #[test]
     fn classify_poll_error_unknown_error() {
-        let action = classify_poll_error("server_error", 5);
+        let action = classify_poll_error("server_error", 5, "login");
         assert!(matches!(
             action,
             PollAction::Error(CliError::Api {

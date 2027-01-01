@@ -1,4 +1,4 @@
-use crate::auth::token::TokenStore;
+use crate::auth::token::{TokenStore, env_token_is_set};
 use crate::client::{
     ChangeRoleRequest, CollaboratorRole, CreateTeamRequest, InviteRequest, SynsClient,
     TeamRepoAccessRequest, TeamRole, UpdateTeamRequest, address_segment,
@@ -222,17 +222,29 @@ fn decline_conflict_move(id: &str) -> String {
     )
 }
 
+/// The command that signs in as another account: `SYNS_TOKEN` stands in
+/// place of whatever `syns login` stores.
+fn sign_in_command() -> &'static str {
+    if env_token_is_set() {
+        "syns setup-token"
+    } else {
+        "syns login"
+    }
+}
+
 /// SPEC u334 Contract Surface, the accept forbidden move.
 fn accept_forbidden_move(id: &str) -> String {
     format!(
-        "invitation '{id}' has expired or is addressed to another account; sign in as its invitee with: syns login, or ask the team for a new invitation"
+        "invitation '{id}' has expired or is addressed to another account; sign in as its invitee with: {}, or ask the team for a new invitation",
+        sign_in_command()
     )
 }
 
 /// SPEC u334 Contract Surface, the decline forbidden move.
 fn decline_forbidden_move(id: &str) -> String {
     format!(
-        "invitation '{id}' is addressed to another account; sign in as its invitee with: syns login"
+        "invitation '{id}' is addressed to another account; sign in as its invitee with: {}",
+        sign_in_command()
     )
 }
 

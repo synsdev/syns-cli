@@ -1,5 +1,5 @@
 use crate::auth::device::DeviceAuthFlow;
-use crate::auth::token::TokenStore;
+use crate::auth::token::{TokenStore, env_token_is_set};
 use crate::client::SynsClient;
 use crate::config::Config;
 use crate::errors::CliError;
@@ -7,7 +7,13 @@ use crate::output::Output;
 use serde_json::json;
 
 pub async fn cmd_login(config: &Config, output: &Output) -> Result<(), CliError> {
-    let token = DeviceAuthFlow::run(config.server_url()).await?;
+    if env_token_is_set() {
+        return Err(CliError::Config {
+            message: "SYNS_TOKEN is set and used in place of a login \u{2014} unset it, then run 'syns login'".into(),
+        });
+    }
+
+    let token = DeviceAuthFlow::run(config.server_url(), "syns-machine", "login").await?;
 
     let store = TokenStore::new(config.credentials_path());
     store.write(&token)?;

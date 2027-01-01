@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::auth::token::check_env_token;
 // Issue 268, roadmap 277: a raw read's resends are `client::resend_read`'s.
 use crate::client::{CollaboratorRole, EntryType, PushResponse, SynsClient, resend_read};
 use crate::errors::{ApiErrorContext, CliError};
@@ -152,6 +153,9 @@ pub enum SyncOutcome {
 #[derive(Debug, Default)]
 pub struct PublishRight {
     answer: std::sync::OnceLock<bool>,
+    /// Whether the run set out to publish, so that no role under a refused
+    /// `SYNS_TOKEN` ends it.
+    publishing: bool,
     kept: std::sync::Mutex<Option<KeptWork>>,
 }
 
@@ -170,6 +174,17 @@ impl PublishRight {
     /// A right read through `EP-get-repo` when first asked.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `new` for a run that set out to publish, `syns sync` and `syns
+    /// resolution continue`: a public repository answers a refused
+    /// `SYNS_TOKEN` no role, as one signed out, so where none is answered
+    /// the token is checked and a refused one is the run's refusal.
+    pub fn publishing() -> Self {
+        Self {
+            publishing: true,
+            ..Self::default()
+        }
     }
 
     /// The right of a run holding no credential: none, asked of no one.
@@ -211,7 +226,15 @@ impl PublishRight {
         let answer = match token {
             None => false,
             Some(token) => match client.get_repo(&repo_id(copy), Some(token)).await {
-                Ok(record) => !matches!(record.role, None | Some(CollaboratorRole::Read)),
+                Ok(record) => {
+                    if record.role.is_none()
+                        && self.publishing
+                        && let Err(err @ CliError::AuthRequired) = check_env_token(client).await
+                    {
+                        return Err(err);
+                    }
+                    !matches!(record.role, None | Some(CollaboratorRole::Read))
+                }
                 Err(err) if is_repository_not_found(&err) => true,
                 Err(err) => return Err(err),
             },
@@ -4895,11 +4918,11 @@ async fn continue_locked(
     match right {
         Some(right) if handed_back(&outcome) && copy.resolution()?.is_some() => {
             // Read only now, so a continue that publishes asks nothing more.
-            if !matches!(
-                right.can_publish(client, Some(token), copy).await,
-                Ok(false)
-            ) {
-                return outcome;
+            match right.can_publish(client, Some(token), copy).await {
+                Ok(false) => {}
+                // A refused token says nothing of the person's role.
+                Err(err @ CliError::AuthRequired) => return Err(err),
+                _ => return outcome,
             }
             copy.remove_outbox()?;
             copy.remove_resolution()?;
