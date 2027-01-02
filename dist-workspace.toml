@@ -20,6 +20,15 @@ targets = [
 ]
 pr-run-mode = "plan"
 
+# What the binaries need, so Amazon Linux 2023 is accepted: dist would ask for the builder's 2.35.
+[dist.min-glibc-version]
+"*" = "2.34"
+
+# install.sh is ours, not generated: it picks the folder, then runs the generated syns-installer.sh.
+[[dist.extra-artifacts]]
+artifacts = ["install.sh"]
+build = ["true"]
+
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-15"
 x86_64-apple-darwin = "macos-15-intel"

@@ -1,0 +1,91 @@
+name: install
+
+# The installer on fresh machines: as this checkout would release it, and after each release as it was released.
+on:
+  pull_request:
+    paths: &paths
+      - install.sh
+      - tests/install/**
+      - dist-workspace.toml
+      - .github/workflows/install.yml
+  push:
+    branches: [main]
+    paths: *paths
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  assets:
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - name: Install dist
+        if: github.event_name != 'workflow_run'
+        run: curl --proto '=https' --tlsv1.2 -LsSf https://github.com/axodotdev/cargo-dist/releases/download/v0.31.0/cargo-dist-installer.sh | sh
+      - run: tests/install/assets.sh target/install-assets ${{ github.event_name == 'workflow_run' && 'released' || '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: install-assets
+          path: target/install-assets
+
+  linux:
+    needs: assets
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: install-assets
+          path: target/install-assets
+      - run: tests/install/matrix.sh target/install-assets/install.sh
+      # The generated installer alone puts syns where only login shells look: the matrix must say so.
+      - name: The matrix fails on the generated installer alone
+        run: |
+          IMAGES=debian:12 ROWS=root tests/install/matrix.sh target/install-assets/syns-installer.sh | tee out || true
+          grep -q '^NOT OK debian:12 root: root: sh -c' out
+
+  macos:
+    needs: assets
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: install-assets
+          path: target/install-assets
+      - run: tests/install/macos.sh target/install-assets/install.sh
+
+  windows:
+    needs: assets
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
+        with:
+          name: install-assets
+          path: target/install-assets
+      - name: A new terminal runs syns after install.ps1
+        shell: powershell
+        run: |
+          $env:SYNS_INSTALLER_GITHUB_BASE_URL = 'http://127.0.0.1:8000/ok'
+          $server = Start-Process python -ArgumentList 'tests/install/server.py', 'install.sh', 'target/install-assets' -PassThru -NoNewWindow
+          curl.exe -fs --retry 10 --retry-connrefused --retry-delay 1 -o NUL http://127.0.0.1:8000/ok/syns-installer.ps1
+          powershell -ExecutionPolicy Bypass -Command "irm $env:SYNS_INSTALLER_GITHUB_BASE_URL/synsdev/syns-cli/releases/latest/download/syns-installer.ps1 | iex"
+          $installed = $LASTEXITCODE
+          Stop-Process $server
+          if ($installed -ne 0) { exit 1 }
+          # What Windows gives a new terminal: the machine's PATH, then the user's.
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          powershell -Command "`$ErrorActionPreference = 'Stop'; syns --version; exit `$LASTEXITCODE" # else a missing syns exits 0
+          exit $LASTEXITCODE
